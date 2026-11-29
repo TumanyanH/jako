@@ -156,7 +156,48 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - **Memory:** the speculative pool high-water mark, which must stay under its cap.
 - **Done when:** `cargo xtask demo` reproduces all metrics from a clean checkout, and the report includes the randomized control and the fast-storage configuration. *The demo is "done" even if the gains are small. The point is honest measurement.*
 
-## Beyond M7 (unscheduled)
+## M8 — Whole-system snapshots & time-travel undo
+**Goal:** a "magic hotkey" returns the *entire machine* to how it was 1–5 steps ago, like stepping back through screenshots. Every app, every window and the screen look exactly as they did then.
+
+**How:** a step boundary is a committed user action (an input event, through the future compositor). At each boundary the kernel takes one **atomic, system-wide** checkpoint:
+- every address space is COW-snapshotted (M2), so no data is copied;
+- every thread's registers;
+- every handle table;
+- every kernel object version (ARCHITECTURE §14);
+- file versions (from M8b).
+
+Checkpoints live in a 5-slot ring. Restoring rolls back **everything inside the machine at once**, so apps that talked to each other stay consistent. The UI is just a user-space process, so its windows and layout come back with it, and it redraws the screen from that state.
+
+Prior art: EROS (Shapiro et al., SOSP'99) and Aurora (Tsalapatis et al., SOSP'21) checkpoint whole systems with COW; Linux CRIU checkpoints process trees.
+
+**What never rolls back (reported to the user on restore, never faked):**
+- **network effects:** sent data is gone and open connections break; apps get a "connection reset";
+- **device effects:** printing, audio already played, USB;
+- **wall-clock time:** it always moves forward, because rolling it back breaks TLS and logins;
+- **randomness and crypto state:** the RNG is re-seeded after every restore so nonces are never reused;
+- **the undo ring itself.**
+
+**Costs and limits:**
+- A step costs about the memory written during it. Five steps are guaranteed only within a configurable budget, in RAM or spilled to disk as Aurora does. When the budget runs out, the oldest steps are dropped and the user is told how far back undo can go.
+- The display is restored by redrawing from the restored state. GPU memory itself isn't saved.
+- Checkpoints keep old secrets in memory longer. They are per-user, wiped when dropped, and restoring needs a capability.
+
+**Stages:**
+- **M8a: system-wide in-memory checkpoints.** Atomic checkpoint and restore of all processes and kernel objects.
+  - **Done when:**
+    - several interacting processes each change state over 6 steps; restoring step *k* gives byte-identical memory, registers and handles for **all** of them;
+    - the oldest step was dropped;
+    - a closed process comes back;
+    - an effect that left the machine is listed as non-reversible;
+    - the clock did not go back and the RNG was re-seeded;
+    - frame refcounts return to baseline when slots drop;
+    - the memory per step is reported.
+- **M8b: files.** Needs a writable versioned COW filesystem (DECISIONS OPEN-15).
+  - **Done when:** file contents match their state at step *k* byte for byte.
+- **M8c: the hotkey and the screen.** Needs the future compositor and shell.
+  - **Done when:** after pressing the hotkey, a pixel comparison of the restored screen against the screen captured at step *k* is identical (excluding clock widgets).
+
+## Beyond M8 (unscheduled)
 - Level C branch adoption.
 - A persistent filesystem.
 - aarch64 and RISC-V arch crates.

@@ -369,6 +369,16 @@ Status labels below: **Risk** means it may not work. **Open** means we haven't d
 12. **Open – the ring-0 WASM option** (see §2).
 13. **Open – multi-user trust domains**, i.e. how the label component is assigned (per app vs. per window or document). This matters once a UI exists.
 
+## 14. Design rule: all state is snapshot-able (for M8 undo)
+
+Whole-system undo (ROADMAP M8) works only if **every** piece of state can be checkpointed and restored. That covers user memory, kernel objects and, later, the compositor and filesystem. The rule, effective now:
+1. **Kernel state lives in explicitly owned objects** with version counters (§6), never in hidden globals or caches that can't be rebuilt.
+2. **Every kernel object type implements checkpoint and restore**, or is explicitly marked *external*: network, devices, clock, RNG. External state is reported on restore, never faked.
+3. **Device drivers re-initialize** hardware after a restore. They don't try to restore hardware registers.
+4. **Restore re-seeds the RNG** and never moves the clock backwards.
+
+The same mechanism serves speculation: a branch is a checkpoint that may be adopted (§5, level C), and undo restores a checkpoint that was already committed.
+
 ## 13. Not blocking a future UI
 
 - Input events are first-class **triggers**, so a future compositor or shell only has to deliver input through the kernel's input queue, with event classes.

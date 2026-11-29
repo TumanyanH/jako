@@ -154,6 +154,10 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - per-CPU syscall scratch slots.
 - **Recommendation:** add SMP after M3 and before M6. Core scheduling for trust domains (ARCHITECTURE §8) needs it.
 
+### OPEN-15 — Writable versioned filesystem (needed for M8b file undo)
+- **Recommendation:** a copy-on-write filesystem whose inode version counters double as snapshot generations (in the spirit of ZFS/btrfs snapshots), so undo and speculation validation share one mechanism.
+- **Alternative:** a write-ahead journal with undo records. That is simpler, but undo depth is then bounded by the journal size.
+
 ### OPEN-13 — CI hosting
 - **Repository:** https://github.com/TumanyanH/jako (since 2026-11-29).
 - **Open:** hosted CI. `cargo xtask ci` needs QEMU, OVMF, Limine 12.x, xorriso and cargo-deny on the runner.
