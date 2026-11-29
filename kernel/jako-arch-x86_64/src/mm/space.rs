@@ -58,6 +58,24 @@ impl UserPerms {
     }
 }
 
+/// How `copy_pages` may touch memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    KernelRead,
+    KernelWrite,
+    UserRead,
+    UserWrite,
+}
+
+impl Access {
+    fn is_user(self) -> bool {
+        matches!(self, Access::UserRead | Access::UserWrite)
+    }
+    fn is_write(self) -> bool {
+        matches!(self, Access::KernelWrite | Access::UserWrite)
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     /// Physical address of this space's PML4.
@@ -210,63 +228,111 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Kernel-side write into this space, regardless of user write
-    /// permission. COW pages are copied first, so other spaces never see it.
-    pub fn write_bytes(&self, virt: u64, data: &[u8]) -> Result<(), MapError> {
+    /// Copy `len` bytes at `virt` page by page under the page-table lock,
+    /// enforcing `access`. `f(frame_ptr, done, n)` copies `n` bytes between
+    /// the buffer at offset `done` and `frame_ptr`.
+    fn copy_pages(
+        &self,
+        virt: u64,
+        len: usize,
+        access: Access,
+        mut f: impl FnMut(*mut u8, usize, usize),
+    ) -> Result<(), MapError> {
+        let end = virt.checked_add(len as u64).ok_or(MapError::BadAddress)?;
+        if end > USER_END {
+            return Err(MapError::BadAddress);
+        }
         let mut done = 0;
-        while done < data.len() {
+        while done < len {
             let addr = virt + done as u64;
             let page = addr & !(PAGE_SIZE - 1);
             let offset = (addr - page) as usize;
-            let n = (PAGE_SIZE as usize - offset).min(data.len() - done);
-            check_user_page(page)?;
+            let n = (PAGE_SIZE as usize - offset).min(len - done);
             let _guard = LOCK.lock();
             let e = walk_in(self.inner.root, page, false, true)?;
-            if read(e) & Flags::PRESENT.0 == 0 {
+            let flags = Flags(read(e));
+            if !flags.contains(Flags::PRESENT) {
                 return Err(MapError::NotMapped);
             }
-            break_cow(e, page)?;
+            if access.is_user() && !flags.contains(Flags::USER) {
+                return Err(MapError::Denied);
+            }
+            if access == Access::UserWrite
+                && !flags.contains(Flags::WRITABLE)
+                && !flags.contains(Flags::COW)
+            {
+                return Err(MapError::Denied);
+            }
+            if access.is_write() {
+                break_cow(e, page)?;
+            }
             let phys = read(e) & ADDR_MASK;
-            let src = data.get(done..done + n).ok_or(MapError::BadAddress)?;
-            // SAFETY: `phys` is a frame owned by this space (private after
-            // `break_cow`), mapped by the HHDM; `offset + n <= 4096`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    (phys_to_virt(phys) as *mut u8).wrapping_add(offset),
-                    n,
-                )
-            };
+            f(
+                (phys_to_virt(phys) as *mut u8).wrapping_add(offset),
+                done,
+                n,
+            );
             done += n;
         }
         Ok(())
     }
 
+    fn copy_in(&self, virt: u64, data: &[u8], access: Access) -> Result<(), MapError> {
+        self.copy_pages(virt, data.len(), access, |dst, done, n| {
+            if let Some(src) = data.get(done..done + n) {
+                // SAFETY: `dst` points `offset` bytes into a frame mapped in
+                // this space and made private by `break_cow`. It is reached
+                // through the HHDM with `offset + n <= 4096`, while the
+                // page-table lock is held, so the frame can't be freed or
+                // remapped during the copy.
+                unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, n) };
+            }
+        })
+    }
+
+    fn copy_out(&self, virt: u64, buf: &mut [u8], access: Access) -> Result<(), MapError> {
+        self.copy_pages(virt, buf.len(), access, |src, done, n| {
+            if let Some(dst) = buf.get_mut(done..done + n) {
+                // SAFETY: as in `copy_in`; reading a mapped user frame.
+                unsafe { core::ptr::copy_nonoverlapping(src.cast_const(), dst.as_mut_ptr(), n) };
+            }
+        })
+    }
+
+    /// Kernel-side write into this space, regardless of user write
+    /// permission (e.g. loading code). COW pages are copied first, so other
+    /// spaces never see it.
+    pub fn write_bytes(&self, virt: u64, data: &[u8]) -> Result<(), MapError> {
+        self.copy_in(virt, data, Access::KernelWrite)
+    }
+
     /// Kernel-side read from this space.
     pub fn read_bytes(&self, virt: u64, buf: &mut [u8]) -> Result<(), MapError> {
-        let mut done = 0;
-        while done < buf.len() {
-            let addr = virt + done as u64;
-            let page = addr & !(PAGE_SIZE - 1);
-            let offset = (addr - page) as usize;
-            let n = (PAGE_SIZE as usize - offset).min(buf.len() - done);
-            check_user_page(page)?;
-            let phys = {
-                let _guard = LOCK.lock();
-                translate_in(self.inner.root, page).ok_or(MapError::NotMapped)?
-            };
-            let dst = buf.get_mut(done..done + n).ok_or(MapError::BadAddress)?;
-            // SAFETY: `phys` is a frame mapped in this space, so it stays
-            // allocated while the space lives (we hold `&self`). It is
-            // mapped by the HHDM, and `offset + n <= 4096`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (phys_to_virt(phys) as *const u8).wrapping_add(offset),
-                    dst.as_mut_ptr(),
-                    n,
-                )
-            };
-            done += n;
+        self.copy_out(virt, buf, Access::KernelRead)
+    }
+
+    /// Copy from user memory *with the user's own permissions*: every page
+    /// must be user-accessible. Use this for syscall arguments.
+    pub fn copy_from_user(&self, virt: u64, buf: &mut [u8]) -> Result<(), MapError> {
+        self.copy_out(virt, buf, Access::UserRead)
+    }
+
+    /// Copy into user memory with the user's own permissions: every page must
+    /// be user-writable (or COW, which is then broken). Use this for syscall results.
+    pub fn copy_to_user(&self, virt: u64, data: &[u8]) -> Result<(), MapError> {
+        self.copy_in(virt, data, Access::UserWrite)
+    }
+
+    /// Map `pages` fresh zeroed pages starting at `virt`. If one fails, the
+    /// pages mapped so far stay mapped (they are freed with the space).
+    pub fn map_zeroed_range(
+        &self,
+        virt: u64,
+        pages: u64,
+        perms: UserPerms,
+    ) -> Result<(), MapError> {
+        for i in 0..pages {
+            self.map_zeroed(virt + i * PAGE_SIZE, perms)?;
         }
         Ok(())
     }

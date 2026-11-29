@@ -4,6 +4,7 @@
 //! Calling convention (x86_64): number in `rax`, arguments in `rdi`, `rsi`,
 //! `rdx`, `r10`, `r8`, `r9`. The kernel returns a value >= 0 in `rax`, or
 //! `-(errno)` on failure. `rcx` and `r11` are clobbered by `syscall`.
+//! The full reference is `docs/SYSCALLS.md`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -15,10 +16,72 @@ pub mod sys {
     pub const DEBUG_PROGRESS: u64 = 1;
     /// `yield() -> 0`: give up the rest of the time slice.
     pub const YIELD: u64 = 2;
+    /// `write(handle, ptr, len) -> written`. Needs `WRITE` on the handle.
+    pub const WRITE: u64 = 3;
+    /// `read(handle, ptr, len) -> read` (0 at end of file). Needs `READ`.
+    pub const READ: u64 = 4;
+    /// `open(dir, path_ptr, path_len, flags) -> handle`. Needs `READ` on `dir`.
+    /// Relative paths can't escape `dir` (no `..` above it).
+    pub const OPEN: u64 = 5;
+    /// `close(handle) -> 0`.
+    pub const CLOSE: u64 = 6;
+    /// `stat(dir, path_ptr, path_len, out_ptr) -> 0`. Writes a [`super::Stat`].
+    pub const STAT: u64 = 7;
+    /// `fstat(handle, out_ptr) -> 0`. Writes a [`super::Stat`].
+    pub const FSTAT: u64 = 8;
+    /// `readdir(dir, index, out_ptr, out_len) -> bytes`. Writes the entry at
+    /// `index` as a [`super::DirEntryHeader`] followed by the name. Returns 0
+    /// past the last entry.
+    pub const READDIR: u64 = 9;
+    /// `clock(id) -> nanoseconds`. See [`super::ClockId`].
+    pub const CLOCK: u64 = 10;
+    /// `random(ptr, len) -> 0`. Fill a buffer with random bytes.
+    pub const RANDOM: u64 = 11;
+    /// `map_anon(len) -> addr`. Map zeroed read/write memory. Successive
+    /// calls return adjacent ranges.
+    pub const MAP_ANON: u64 = 12;
+    /// `seek(handle, offset, whence) -> new_offset`. `whence`: 0 set, 1 current, 2 end.
+    pub const SEEK: u64 = 13;
+    /// `args(ptr, len) -> total_len`. Copy the process's argument string
+    /// (space-separated, UTF-8) into the buffer; returns its full length.
+    pub const ARGS: u64 = 14;
+}
+
+/// Handles every new process starts with.
+pub mod handles {
+    use super::Handle;
+    /// Console output (`WRITE`).
+    pub const CONSOLE: Handle = Handle(0);
+    /// Root directory of the initial filesystem (`READ`).
+    pub const ROOT: Handle = Handle(1);
+}
+
+/// Process exit codes with a fixed meaning.
+pub mod exit {
+    /// The WebAssembly runtime could not start (bad arguments, missing runtime state).
+    pub const RUNTIME_ERROR: u64 = 125;
+    /// The module could not be loaded, validated or linked.
+    pub const BAD_MODULE: u64 = 126;
+    /// The module trapped (e.g. `unreachable`, out-of-bounds access).
+    pub const TRAP: u64 = 134;
+    /// The module used up its fuel (instruction budget).
+    pub const OUT_OF_FUEL: u64 = 137;
+}
+
+/// `open` flags.
+pub mod open_flags {
+    /// The target must be a directory.
+    pub const DIRECTORY: u64 = 1 << 0;
+    /// Open for writing (rejected on read-only filesystems with `ReadOnly`).
+    pub const WRITE: u64 = 1 << 1;
+    /// Create if missing (also rejected with `ReadOnly`).
+    pub const CREATE: u64 = 1 << 2;
+    /// Truncate (also rejected with `ReadOnly`).
+    pub const TRUNCATE: u64 = 1 << 3;
 }
 
 /// Error codes returned (negated) by system calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u16)]
 pub enum Errno {
     /// No such system call.
@@ -35,26 +98,57 @@ pub enum Errno {
     BadHandle = 6,
     /// A quota (e.g. the speculative memory pool) is exhausted.
     OutOfQuota = 7,
+    /// No such file or directory.
+    NoEnt = 8,
+    /// A path component is not a directory.
+    NotDir = 9,
+    /// The target is a directory.
+    IsDir = 10,
+    /// The filesystem is read-only.
+    ReadOnly = 11,
+    /// A path or name is too long.
+    NameTooLong = 12,
+    /// The path would leave the directory the handle grants (`..` above it).
+    NotCapable = 13,
+    /// The output buffer is too small.
+    Range = 14,
 }
 
 impl Errno {
+    const ALL: [Errno; 14] = [
+        Errno::NoSys,
+        Errno::Inval,
+        Errno::Fault,
+        Errno::NoMem,
+        Errno::Perm,
+        Errno::BadHandle,
+        Errno::OutOfQuota,
+        Errno::NoEnt,
+        Errno::NotDir,
+        Errno::IsDir,
+        Errno::ReadOnly,
+        Errno::NameTooLong,
+        Errno::NotCapable,
+        Errno::Range,
+    ];
+
     /// The value placed in `rax`: `-(errno)` as a two's-complement u64.
     pub const fn to_return(self) -> u64 {
         (-(self as i64)) as u64
     }
 
     /// Decode a raw return value; `None` if it is a success value.
-    pub const fn from_return(raw: u64) -> Option<Self> {
-        Some(match -(raw as i64) {
-            1 => Self::NoSys,
-            2 => Self::Inval,
-            3 => Self::Fault,
-            4 => Self::NoMem,
-            5 => Self::Perm,
-            6 => Self::BadHandle,
-            7 => Self::OutOfQuota,
-            _ => return None,
-        })
+    pub fn from_return(raw: u64) -> Option<Self> {
+        let code = -(raw as i64);
+        Self::ALL.iter().copied().find(|e| *e as i64 == code)
+    }
+
+    /// Split a raw return value into `Ok(value)` or `Err(errno)`.
+    pub fn result(raw: u64) -> Result<u64, Self> {
+        match Self::from_return(raw) {
+            Some(e) => Err(e),
+            None => Ok(raw),
+        }
     }
 }
 
@@ -102,25 +196,142 @@ impl Rights {
     }
 }
 
+/// Kind of filesystem object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FileKind {
+    /// Regular file.
+    Regular = 1,
+    /// Directory.
+    Directory = 2,
+    /// Character device (the console).
+    CharDevice = 3,
+}
+
+impl FileKind {
+    /// Decode from the wire byte.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Regular),
+            2 => Some(Self::Directory),
+            3 => Some(Self::CharDevice),
+            _ => None,
+        }
+    }
+}
+
+/// Clocks for `sys::CLOCK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum ClockId {
+    /// Time since boot. Never goes backwards.
+    Monotonic = 0,
+    /// Wall-clock time. Until Jako reads an RTC, this equals `Monotonic`.
+    Realtime = 1,
+}
+
+/// File metadata, as written by `sys::STAT` / `sys::FSTAT`. Wire size: [`Stat::SIZE`] bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    /// Object kind.
+    pub kind: FileKind,
+    /// Inode number (unique within the filesystem).
+    pub ino: u64,
+    /// Size in bytes (0 for directories and devices).
+    pub size: u64,
+    /// Version counter, bumped on every change (ARCHITECTURE §6). Read-only
+    /// objects keep their initial version.
+    pub version: u64,
+}
+
+impl Stat {
+    /// Encoded size.
+    pub const SIZE: usize = 32;
+
+    /// Little-endian layout: kind u8, 7 padding bytes, ino u64, size u64, version u64.
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0] = self.kind as u8;
+        out[8..16].copy_from_slice(&self.ino.to_le_bytes());
+        out[16..24].copy_from_slice(&self.size.to_le_bytes());
+        out[24..32].copy_from_slice(&self.version.to_le_bytes());
+        out
+    }
+
+    /// Decode; `None` if too short or the kind is unknown.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        Some(Self {
+            kind: FileKind::from_u8(*b.first()?)?,
+            ino: u64_at(b, 8)?,
+            size: u64_at(b, 16)?,
+            version: u64_at(b, 24)?,
+        })
+    }
+}
+
+/// Header of one directory entry written by `sys::READDIR`; the name bytes
+/// (UTF-8, no terminator) follow directly. Wire size: [`DirEntryHeader::SIZE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirEntryHeader {
+    /// Inode number.
+    pub ino: u64,
+    /// Object kind.
+    pub kind: FileKind,
+    /// Length of the name that follows.
+    pub name_len: u16,
+}
+
+impl DirEntryHeader {
+    /// Encoded size.
+    pub const SIZE: usize = 16;
+
+    /// Little-endian layout: ino u64, kind u8, 1 padding byte, name_len u16, 4 padding bytes.
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.ino.to_le_bytes());
+        out[8] = self.kind as u8;
+        out[10..12].copy_from_slice(&self.name_len.to_le_bytes());
+        out
+    }
+
+    /// Decode; `None` if too short or the kind is unknown.
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        let len = b.get(10..12)?;
+        Some(Self {
+            ino: u64_at(b, 0)?,
+            kind: FileKind::from_u8(*b.get(8)?)?,
+            name_len: u16::from_le_bytes([len[0], len[1]]),
+        })
+    }
+}
+
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    let s = b.get(at..at + 8)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(s);
+    Some(u64::from_le_bytes(a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn errno_roundtrip() {
-        for e in [
-            Errno::NoSys,
-            Errno::Inval,
-            Errno::Fault,
-            Errno::NoMem,
-            Errno::Perm,
-            Errno::BadHandle,
-            Errno::OutOfQuota,
-        ] {
+        for e in Errno::ALL {
             assert_eq!(Errno::from_return(e.to_return()), Some(e));
+            assert_eq!(Errno::result(e.to_return()), Err(e));
         }
         assert_eq!(Errno::from_return(0), None);
-        assert_eq!(Errno::from_return(42), None);
+        assert_eq!(Errno::result(42), Ok(42));
+    }
+
+    #[test]
+    fn errno_numbers_are_stable() {
+        // These values are ABI; changing one breaks every compiled program.
+        assert_eq!(Errno::NoEnt as u16, 8);
+        assert_eq!(Errno::NotCapable as u16, 13);
+        assert_eq!(Errno::NoEnt.to_return(), (-8i64) as u64);
     }
 
     #[test]
@@ -129,5 +340,23 @@ mod tests {
         assert!(rw.contains(Rights::READ));
         assert!(!rw.without(Rights::EFFECTFUL).contains(Rights::WRITE));
         assert!(rw.without(Rights::EFFECTFUL).contains(Rights::READ));
+    }
+
+    #[test]
+    fn wire_structs_roundtrip() {
+        let s = Stat {
+            kind: FileKind::Regular,
+            ino: 7,
+            size: 1234,
+            version: 1,
+        };
+        assert_eq!(Stat::decode(&s.encode()), Some(s));
+        assert_eq!(Stat::decode(&[0u8; 31]), None);
+        let d = DirEntryHeader {
+            ino: 9,
+            kind: FileKind::Directory,
+            name_len: 300,
+        };
+        assert_eq!(DirEntryHeader::decode(&d.encode()), Some(d));
     }
 }

@@ -12,11 +12,14 @@ const PERMISSIVE_LICENSE: &str = "MIT OR Apache-2.0";
 const PERMISSIVE_PATHS: &[&str] = &[
     "crates/jako-abi/",
     "crates/jako-intent-api/",
+    "user/jako-rt/",
+    "apps/",
     "docs/INTENT_API.md",
+    "docs/SYSCALLS.md",
 ];
 
 /// Directories that are never scanned.
-const SKIP_DIRS: &[&str] = &[".git", "target", "build", "LICENSES"];
+const SKIP_DIRS: &[&str] = &[".git", "target", "build", "LICENSES", "graphify-out"];
 
 /// Files that are license texts or generated, not sources.
 const EXEMPT_FILES: &[&str] = &[

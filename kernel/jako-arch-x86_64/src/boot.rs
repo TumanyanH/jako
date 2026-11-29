@@ -7,8 +7,8 @@
 use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::request::{
-    BootloaderInfoRequest, FirmwareTypeRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker,
-    RequestsStartMarker, StackSizeRequest,
+    BootloaderInfoRequest, FirmwareTypeRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
+    RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -42,6 +42,10 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static MODULES: ModuleRequest = ModuleRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -147,4 +151,31 @@ pub fn init() -> BootInfo {
         memory,
         tsc_hz: crate::timer::tsc_hz(),
     }
+}
+
+/// A file loaded by the bootloader next to the kernel (e.g. the initramfs).
+#[derive(Debug, Clone, Copy)]
+pub struct BootModule {
+    /// Path the bootloader loaded it from, e.g. `/boot/initramfs.tar`.
+    pub path: &'static str,
+    /// The file contents.
+    pub data: &'static [u8],
+}
+
+/// Find a boot module whose path ends with `suffix`.
+pub fn module(suffix: &str) -> Option<BootModule> {
+    let response = MODULES.get_response()?;
+    response.modules().iter().find_map(|file| {
+        let path = file.path().to_str().ok()?;
+        if !path.ends_with(suffix) {
+            return None;
+        }
+        let len = usize::try_from(file.size()).ok()?;
+        // SAFETY: Limine loaded the module at `addr` (an HHDM virtual address)
+        // with `size` bytes, in memory the memory map marks as
+        // EXECUTABLE_AND_MODULES. The frame allocator never hands that memory
+        // out and nothing writes to it, so a shared 'static slice is valid.
+        let data = unsafe { core::slice::from_raw_parts(file.addr().cast_const(), len) };
+        Some(BootModule { path, data })
+    })
 }

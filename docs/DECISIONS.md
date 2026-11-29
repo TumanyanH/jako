@@ -76,12 +76,33 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Decision:** The `syscall` entry stub builds an interrupt-shaped frame and joins the common trap path, so syscalls, interrupts and exceptions share one frame layout and one return path.
 - **Trade-off:** slower than `sysret`, but it avoids the non-canonical-RCX `sysret` pitfall on Intel CPUs. Revisit when syscall latency is measured.
 
+### ADR-0013 — WASM engine: wasmi 2.x, portable dispatch (closes OPEN-01)
+- **Status:** Decided (2026-11-29, during M3).
+- **Decision:** `wasmi` 2.0 with `default-features = false` and the features `validate`, `libm` and `portable-dispatch`.
+  - Licensing: wasmi is `MIT OR Apache-2.0`, and its `wasmparser` dependency is used under its MIT option (`cargo-deny` checks this).
+  - **`portable-dispatch` is required.** wasmi's default tail-call dispatch depends on LLVM sibling-call optimization. In debug builds a long-running loop overflowed the host stack (found by the fuel test).
+  - The wasmi crates are built with `opt-level = 2` even in dev, for speed.
+- **Revisit:** for a JIT (Wasmtime with Pulley or Cranelift) once correctness work is done. That needs the license check noted in the original OPEN-01.
+
+### ADR-0014 — Initramfs format: POSIX ustar
+- **Status:** Decided (2026-11-29, during M3).
+- **Decision:** the initramfs is a plain ustar archive, which standard tools can inspect (`tar tvf build/initramfs.tar`).
+  - `jako-fs::tar` has both the reader the kernel uses and the deterministic writer xtask uses, so there is one tested implementation.
+  - Every header checksum is verified, and only regular files and directories are accepted.
+
+### ADR-0015 — Native user-space runtime: `user/jako-rt` and `user/jako-wasmrt`
+- **Status:** Decided (2026-11-29, during M3).
+- **Decision:** the WASM engine runs in **ring 3** as a native ELF (`/sbin/wasmrt`), so wasmi is not part of the kernel's TCB.
+  - All user-space `unsafe` (the `syscall` instruction, the heap, the entry symbol) lives in `user/jako-rt`. Programs built on it use `#![forbid(unsafe_code)]`, mirroring the kernel's frame-layer rule.
+  - `jako-rt` and the example apps are `MIT OR Apache-2.0`, because native and WASM applications may embed or copy them. `jako-wasmrt` is `GPL-2.0-only`.
+  - User programs use the `x86_64-unknown-none` target without the kernel's linker script. Its default kernel code model also works for code linked below 2 GiB, and it has to match the prebuilt `core`/`alloc` for LTO.
+
 ---
 
 ## Open (each has a recommendation)
 
-### OPEN-01 — WASM engine
-- **Recommendation:** start with **`wasmi`**, an interpreter. It is `no_std`, has built-in fuel metering, and is simple, which makes slice execution and instance snapshotting easy. It is dual `MIT OR Apache-2.0`, so it is GPL-compatible. Move to a faster engine once correctness is established.
+### OPEN-01 — WASM engine → decided in ADR-0013
+- **Original recommendation:** start with **`wasmi`**, an interpreter. It is `no_std`, has built-in fuel metering, and is simple, which makes slice execution and instance snapshotting easy. It is dual `MIT OR Apache-2.0`, so it is GPL-compatible. Move to a faster engine once correctness is established.
 - **Alternatives:**
   - Wasmtime with Pulley or Cranelift. `no_std` support exists but depends on a custom platform layer, and it is large and Apache-2.0 WITH LLVM-exception. *License check required: the LLVM exception may not cure the incompatibility between Apache-2.0 and GPL-2.0-only.*
   - Writing our own interpreter: too much work.

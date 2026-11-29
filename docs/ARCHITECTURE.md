@@ -93,6 +93,7 @@ flowchart TB
 | `jako-arch-x86_64` | lib | no | Limine handoff, 4-level paging, GDT/TSS/IDT, LAPIC/IOAPIC, TSC/HPET, context switch, user entry. |
 | `jako-abi` | lib | yes | Syscall numbers, `Errno`, handles, rights. `MIT OR Apache-2.0`. |
 | `jako-core` | lib | yes | Scheduler policy (classes, run queues) and capability handle tables (ADR-0010). |
+| `jako-fs` | lib | yes | Read-only filesystem: ustar reader/writer, inode tree with version counters, capability-scoped lookup (ADR-0014). |
 | `jako-mm` | lib | yes | Memory-management algorithms: frame allocator now; COW refcounts and speculative quota pools later (ADR-0009). |
 | `jako-intent-graph` | lib | yes | Graph types and serialization. |
 | `jako-learner` | lib | yes | Trace processing and predictors. |
@@ -101,6 +102,9 @@ flowchart TB
 | `jako-recovery` | lib | yes | Errors, state machines, journals, fallible arenas. |
 | `jako-wasm` | lib | yes | Engine adapter (see DECISIONS: the WASM engine choice). |
 | `jako-intent-api` | lib | yes | App SDK. `MIT OR Apache-2.0`. |
+| `user/jako-rt` | user lib | ring 3 | User-space syscalls, entry point, heap, panic handler. The only user-space `unsafe` code. `MIT OR Apache-2.0` (ADR-0015). |
+| `user/jako-wasmrt` | user bin | ring 3 | `/sbin/wasmrt`: runs WASI modules on `jako-wasm`. |
+| `apps/*` | wasm32-wasip1 | — | Example apps (`hello`, `cat`, `spin`), ordinary Rust `std` programs. `MIT OR Apache-2.0`. |
 | `jako-trace-harness` | host bin | Linux only | eBPF tracer via `aya`. Validates the learner on real apps (ADR-0005). |
 | `xtask` | host bin | — | Build, ISO, QEMU, and checks. |
 
@@ -110,6 +114,7 @@ Changes from the initial proposal:
 - **Added `jako-wasm`**, to isolate the engine choice.
 - **Added `jako-mm`** (in M1), so allocation algorithms are host-testable safe code (ADR-0009).
 - **Added `jako-core`** (in M2), for the scheduler policy and capability tables (ADR-0010).
+- **Added `jako-fs`, `user/jako-rt`, `user/jako-wasmrt` and `apps/`** (in M3), for the initramfs, the ring-3 WASM runtime and the example apps (ADR-0014, ADR-0015).
 - **Added `jako-trace-harness`.**
 - **No separate sandbox crate.** COW sandboxes are a kernel VM feature exposed to `jako-speculation` through a trait, which keeps the engine host-testable.
 

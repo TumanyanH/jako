@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Portable kernel core policy: scheduler classes and run queues, capability handle tables.
+//! Portable kernel core policy: scheduler classes and run queues, capability handle tables, ELF validation.
 //!
 //! Pure policy and bookkeeping. The kernel crate wires these to the frame
 //! layer (context switches, timers), so everything here is host-testable.
@@ -15,4 +15,5 @@
 extern crate alloc;
 
 pub mod cap;
+pub mod elf;
 pub mod sched;

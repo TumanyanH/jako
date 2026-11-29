@@ -10,6 +10,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jako-fs = { path = "../crates/jako-fs" }
 
 [lints]
 workspace = true

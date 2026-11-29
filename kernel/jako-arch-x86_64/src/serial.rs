@@ -52,6 +52,17 @@ fn write_byte(byte: u8) {
     }
 }
 
+/// Write raw bytes (e.g. user output) to the console, translating `\n` to `\r\n`.
+pub fn write_bytes(bytes: &[u8]) {
+    let _guard = LOCK.try_lock_for(10_000_000);
+    for &byte in bytes {
+        if byte == b'\n' {
+            write_byte(b'\r');
+        }
+        write_byte(byte);
+    }
+}
+
 /// Zero-sized handle to the serial console, implementing [`fmt::Write`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Serial;

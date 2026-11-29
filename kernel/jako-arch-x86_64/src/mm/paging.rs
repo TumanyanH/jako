@@ -71,6 +71,8 @@ pub enum MapError {
     OutOfFrames,
     /// The address is not 4 KiB aligned, not canonical, or in the wrong half.
     BadAddress,
+    /// The page exists but the requested access is not permitted (user check).
+    Denied,
 }
 
 /// Serializes all page-table modifications.

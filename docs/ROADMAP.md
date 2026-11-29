@@ -68,16 +68,34 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - (c) a scheduler trace assertion: a `Speculative` task is never dispatched while a `Normal` task is runnable on that core. The Normal task runs for about 100 ms (many quanta), so FIFO order alone could not pass. The test was checked to fail when the "speculative" task is given class `Normal`;
   - (d) speculative pool exhaustion returns `Err(OutOfQuota)`, without a panic.
 
-## M3 — WASM runtime and syscall interface
-- `jako-wasm` wraps the chosen engine (see DECISIONS: start with an interpreter), running as a ring-3 process.
-- `jako-abi` defines the initial syscall set and `Errno`.
-- A WASI-style subset is implemented: `fd_read`, `fd_write`, `path_open`, `fd_readdir`, `path_filestat_get`, `clock_time_get`, `random_get`, `proc_exit`.
-- A read-only initramfs (a simple archive) exists, and every VFS object carries a version counter.
+## M3 — WASM runtime and syscall interface ✅ (2026-11-29)
+- **WASM:**
+  - `jako-wasm` runs WASI preview-1 modules on wasmi with fuel metering and a memory cap (ADR-0013), written against a `Platform` trait. Host tests run WAT and the real Rust `std` apps.
+  - `/sbin/wasmrt` (`user/jako-wasmrt`) is a native ring-3 ELF that implements `Platform` with syscalls, through `user/jako-rt` (ADR-0015).
+  - Supported WASI functions:
+    - args and environ;
+    - `fd_write`, `fd_read`, `fd_close`, `fd_seek`, `fd_tell`, `fd_fdstat_get`, `fd_filestat_get`, `fd_prestat_*`, `fd_readdir`;
+    - `path_open`, `path_filestat_get`;
+    - `clock_*`, `random_get`, `proc_exit`, `sched_yield`.
+
+    Anything else is linked as an ENOSYS stub.
+- **Syscalls and loading:**
+  - `jako-abi` defines 15 syscalls and 14 errno values (documented in `docs/SYSCALLS.md`).
+  - Syscalls now check handle rights, and user pointers go through permission-checked copies.
+  - An ELF loader (`jako-core::elf`) enforces W^X.
+- **Filesystem:** a read-only ustar initramfs (`jako-fs`, ADR-0014), loaded as a Limine module. Every inode carries a version counter, and lookups can't escape the directory a handle grants.
+- **Build:** apps (`apps/hello`, `cat`, `spin`) are ordinary Rust `std` programs for `wasm32-wasip1`. xtask builds the runtime, the apps and the initramfs.
+- A normal boot runs `/sbin/wasmrt /bin/hello.wasm`.
+- **Still deferred:** the IOAPIC and ACPI tables. M3 needed no device interrupts (console output is polled, the initramfs is in memory). They move to M7, where the throttled virtio-blk demo needs them.
 - **Done when:**
   - (a) `hello.wasm` prints over serial;
   - (b) `cat.wasm` reads a file from the initramfs and its output matches byte for byte;
-  - (c) an invalid path returns the documented `jako-abi` errno;
-  - (d) a fuel-exhausted instance is terminated cleanly.
+  - (c) an invalid path returns the documented `jako-abi` errno (`NoEnt`, seen by the module as WASI `ENOENT` = 44);
+  - (d) a fuel-exhausted instance is terminated cleanly (exit 137, no leaked frames).
+
+  Additional tests:
+  - syscalls refuse handles without the right, and kernel or unmapped pointers (checked to fail when the rights check is removed);
+  - the ELF loader rejects garbage.
 
 ## M4 — Learner and intent graph (host-testable)
 - `jako-intent-graph`: graph types, bounded serialization.

@@ -8,36 +8,53 @@
 //! Interrupts stay disabled from the decision until the switch.
 
 use crate::arch;
-use crate::arch::mm::paging::MapError;
+use crate::arch::mm::paging::{MapError, USER_END};
 use crate::arch::mm::space::{AddressSpace, UserPerms};
 use crate::arch::sync::IrqSpinLock;
 use crate::arch::task::{TaskError, ThreadId};
 use crate::arch::trap::{SyscallFrame, UserFault};
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
-use jako_abi::{Errno, Rights, sys};
+use jako_abi::{Errno, Rights, handles, sys};
 use jako_core::cap::HandleTable;
+use jako_core::elf::{self, ElfError};
 use jako_core::sched::{Class, Scheduler, Stats};
+use jako_fs::Ino;
 
-/// Where user code is loaded.
+/// Where raw (non-ELF) test programs are loaded.
 pub const CODE_BASE: u64 = 0x40_0000;
-/// Top of the user stack (one page below it is mapped).
+/// Top of the user stack.
 pub const STACK_TOP: u64 = 0x8000_0000;
+/// User stack size for ELF programs (256 KiB).
+const STACK_PAGES: u64 = 64;
+/// Start of the `map_anon` region (64 GiB, far above code and stack).
+pub const HEAP_BASE: u64 = 0x10_0000_0000;
 /// Ticks a task may run before others of its class get a turn (10 ms at 1 kHz).
 const QUANTUM_TICKS: u32 = 10;
 /// Handle-table size per process.
 const MAX_HANDLES: usize = 64;
+/// Captured console output per process (for tests and diagnostics).
+const MAX_CAPTURE: usize = 64 * 1024;
 
 /// Kernel objects reachable through handles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelObject {
-    /// The debug console / progress channel.
-    DebugConsole,
+    /// The console (write-only).
+    Console,
+    /// A directory of the initramfs; grants lookups beneath it.
+    Dir(Ino),
+    /// An open regular file and its read offset.
+    File {
+        /// The file.
+        ino: Ino,
+        /// Next byte to read.
+        offset: u64,
+    },
 }
 
 /// Why a process stopped.
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)] // payloads are for diagnostics (Debug output) and future waiters
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitReason {
     /// Called `exit(code)`.
     Exited(u64),
@@ -49,12 +66,11 @@ pub enum ExitReason {
 
 /// A process and its accounting.
 #[derive(Debug)]
-#[allow(dead_code)] // `space`, `class` and `handles` are read by M3 syscalls
 pub struct Process {
     /// The user address space.
     pub space: AddressSpace,
-    /// Scheduling class.
-    pub class: Class,
+    /// Argument string (`sys::ARGS`).
+    pub args: String,
     /// Number of `DEBUG_PROGRESS` calls.
     pub progress: u64,
     /// Times the scheduler dispatched this process.
@@ -63,8 +79,14 @@ pub struct Process {
     pub first_dispatch_tick: Option<u64>,
     /// Why and when it stopped.
     pub exit: Option<(ExitReason, u64)>,
-    /// Capabilities held by the process. Syscalls start checking them in M3.
+    /// Capabilities held by the process.
     pub handles: HandleTable<KernelObject>,
+    /// Console output, captured up to `MAX_CAPTURE` bytes.
+    pub output: Vec<u8>,
+    /// The most recent syscall error.
+    pub last_error: Option<Errno>,
+    /// Next free address of the `map_anon` region.
+    pub heap_next: u64,
 }
 
 struct State {
@@ -94,6 +116,12 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.lock().as_mut().map(f)
 }
 
+/// Run `f` on the calling thread's process.
+pub fn with_current<R>(f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    let me = arch::task::current();
+    with_state(|st| st.procs.get_mut(&me).map(f)).flatten()
+}
+
 /// Errors from process creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnError {
@@ -101,10 +129,14 @@ pub enum SpawnError {
     Map(MapError),
     /// Creating the thread failed.
     Task(TaskError),
-    /// The program does not fit in one page.
+    /// A raw program does not fit in one page.
     TooLarge,
     /// The handle table could not be set up.
     Handles,
+    /// The ELF image was rejected.
+    Elf(ElfError),
+    /// The argument string does not fit on the initial stack.
+    ArgsTooLong,
 }
 
 /// Start the process layer: the idle thread, the scheduler and the hooks.
@@ -127,14 +159,20 @@ pub fn init() -> Result<(), TaskError> {
     Ok(())
 }
 
-/// Load `program` into a fresh address space and start it in `class`.
+/// Load raw `program` bytes into a fresh address space and start it in
+/// `class` with `arg` in `rdi` (M2 test programs).
 pub fn spawn(program: &[u8], arg: u64, class: Class) -> Result<ThreadId, SpawnError> {
-    let space = AddressSpace::new().map_err(SpawnError::Map)?;
-    load(&space, program)?;
-    spawn_in(space, arg, class)
+    spawn_regs(program, [arg, 0, 0], class)
 }
 
-/// Map `program` at [`CODE_BASE`] and one stack page below [`STACK_TOP`].
+/// Like [`spawn`], with `rdi`, `rsi`, `rdx` set from `regs`.
+pub fn spawn_regs(program: &[u8], regs: [u64; 3], class: Class) -> Result<ThreadId, SpawnError> {
+    let space = AddressSpace::new().map_err(SpawnError::Map)?;
+    load(&space, program)?;
+    start(space, CODE_BASE, STACK_TOP, regs, String::new(), class)
+}
+
+/// Map raw `program` at [`CODE_BASE`] and one stack page below [`STACK_TOP`].
 pub fn load(space: &AddressSpace, program: &[u8]) -> Result<(), SpawnError> {
     if program.len() > 4096 {
         return Err(SpawnError::TooLarge);
@@ -151,22 +189,85 @@ pub fn load(space: &AddressSpace, program: &[u8]) -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// Start a thread at [`CODE_BASE`] in an already loaded `space`.
+/// Start a raw program at [`CODE_BASE`] in an already loaded `space`.
 pub fn spawn_in(space: AddressSpace, arg: u64, class: Class) -> Result<ThreadId, SpawnError> {
-    let mut handles = HandleTable::new(MAX_HANDLES);
-    handles
-        .insert(KernelObject::DebugConsole, Rights::WRITE)
+    start(
+        space,
+        CODE_BASE,
+        STACK_TOP,
+        [arg, 0, 0],
+        String::new(),
+        class,
+    )
+}
+
+/// Load the ELF executable `image` and start it with argument string `args`
+/// (readable through `sys::ARGS`). The process gets the console and the
+/// initramfs root as handles 0 and 1.
+pub fn spawn_elf(image: &[u8], args: &str, class: Class) -> Result<ThreadId, SpawnError> {
+    let elf = elf::parse(image, USER_END).map_err(SpawnError::Elf)?;
+    if args.len() > 4096 {
+        return Err(SpawnError::ArgsTooLong);
+    }
+    let space = AddressSpace::new().map_err(SpawnError::Map)?;
+    for seg in &elf.segments {
+        let start = seg.vaddr & !0xFFF;
+        let end = (seg.vaddr + seg.memsz).next_multiple_of(0x1000);
+        let perms = UserPerms {
+            write: seg.flags.write,
+            exec: seg.flags.exec,
+        };
+        space
+            .map_zeroed_range(start, (end - start) / 0x1000, perms)
+            .map_err(SpawnError::Map)?;
+        space
+            .write_bytes(seg.vaddr, seg.data)
+            .map_err(SpawnError::Map)?;
+    }
+    space
+        .map_zeroed_range(
+            STACK_TOP - STACK_PAGES * 0x1000,
+            STACK_PAGES,
+            UserPerms::READ_WRITE,
+        )
+        .map_err(SpawnError::Map)?;
+    // `_start` is entered by `iretq`, not `call`. Mimic the SysV entry state
+    // a function expects (rsp + 8 is 16-aligned) so the compiler's alignment
+    // assumptions hold.
+    let rsp = STACK_TOP - 8;
+    start(space, elf.entry, rsp, [0, 0, 0], String::from(args), class)
+}
+
+fn start(
+    space: AddressSpace,
+    entry: u64,
+    rsp: u64,
+    regs: [u64; 3],
+    args: String,
+    class: Class,
+) -> Result<ThreadId, SpawnError> {
+    let mut table = HandleTable::new(MAX_HANDLES);
+    let console = table
+        .insert(KernelObject::Console, Rights::WRITE)
         .map_err(|_| SpawnError::Handles)?;
-    let thread =
-        arch::task::spawn_user(&space, CODE_BASE, STACK_TOP, arg).map_err(SpawnError::Task)?;
+    let root = table
+        .insert(KernelObject::Dir(Ino::ROOT), Rights::READ)
+        .map_err(|_| SpawnError::Handles)?;
+    if (console, root) != (handles::CONSOLE, handles::ROOT) {
+        return Err(SpawnError::Handles);
+    }
+    let thread = arch::task::spawn_user(&space, entry, rsp, regs).map_err(SpawnError::Task)?;
     let process = Process {
         space,
-        class,
+        args,
         progress: 0,
         dispatches: 0,
         first_dispatch_tick: None,
         exit: None,
-        handles,
+        handles: table,
+        output: Vec::new(),
+        last_error: None,
+        heap_next: HEAP_BASE,
     };
     arch::cpu::without_interrupts(|| {
         with_state(|st| {
@@ -175,6 +276,15 @@ pub fn spawn_in(space: AddressSpace, arg: u64, class: Class) -> Result<ThreadId,
         })
     });
     Ok(thread)
+}
+
+/// Append console output to the calling process's capture buffer.
+pub fn capture_output(data: &[u8]) {
+    with_current(|p| {
+        let room = MAX_CAPTURE.saturating_sub(p.output.len());
+        p.output
+            .extend_from_slice(data.get(..room.min(data.len())).unwrap_or(&[]));
+    });
 }
 
 /// Scheduler tick count (1 kHz while the timer runs).
@@ -205,6 +315,15 @@ pub fn sleep_ticks(n: u64) {
             st.dispatch(false)
         });
         if let Some(next) = next {
+            let _ = arch::task::switch_to(next);
+        }
+    });
+}
+
+/// Give up the CPU to other runnable tasks of the same or higher class.
+pub fn yield_now() {
+    arch::cpu::without_interrupts(|| {
+        if let Some(next) = with_state(|st| st.dispatch(true)) {
             let _ = arch::task::switch_to(next);
         }
     });
@@ -242,7 +361,7 @@ pub fn collect(id: ThreadId) -> Option<Process> {
 }
 
 /// End the calling user thread and switch away for good.
-fn exit_current(reason: ExitReason) -> ! {
+pub fn exit_current(reason: ExitReason) -> ! {
     arch::cpu::disable_interrupts();
     let me = arch::task::current();
     let next = with_state(|st| {
@@ -287,26 +406,26 @@ fn on_tick() {
 
 /// Syscall hook (IF=0).
 fn on_syscall(frame: &mut SyscallFrame<'_>) {
-    let [a0, ..] = frame.args();
-    match frame.number() {
-        sys::EXIT => exit_current(ExitReason::Exited(a0)),
+    let args = frame.args();
+    let result = match frame.number() {
+        sys::EXIT => exit_current(ExitReason::Exited(args[0])),
         sys::DEBUG_PROGRESS => {
-            let me = arch::task::current();
-            with_state(|st| {
-                if let Some(p) = st.procs.get_mut(&me) {
-                    p.progress += 1;
-                }
-            });
-            frame.set_return(0);
+            with_current(|p| p.progress += 1);
+            Ok(0)
         }
         sys::YIELD => {
-            frame.set_return(0);
-            if let Some(next) = with_state(|st| st.dispatch(true)) {
-                let _ = arch::task::switch_to(next);
-            }
+            yield_now();
+            Ok(0)
         }
-        _ => frame.set_return(Errno::NoSys.to_return()),
-    }
+        number => crate::syscall::dispatch(number, args),
+    };
+    frame.set_return(match result {
+        Ok(value) => value,
+        Err(e) => {
+            with_current(|p| p.last_error = Some(e));
+            e.to_return()
+        }
+    });
 }
 
 /// User-fault hook: the process is terminated.

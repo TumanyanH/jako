@@ -10,6 +10,7 @@ use crate::arch::qemu::ExitCode;
 use crate::arch::task::ThreadId;
 use crate::proc::{self, ExitReason};
 use crate::user;
+use crate::vfs;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -60,6 +61,24 @@ const TESTS: &[Test] = &[
     (
         "m2_speculative_pool_exhaustion_is_an_error",
         speculative_pool_exhaustion_is_an_error,
+    ),
+    (
+        "m3_syscalls_enforce_handle_rights_and_user_pointers",
+        syscalls_enforce_rights,
+    ),
+    (
+        "m3_elf_loader_rejects_bad_images",
+        elf_loader_rejects_bad_images,
+    ),
+    ("m3_hello_wasm_prints", hello_wasm_prints),
+    (
+        "m3_cat_wasm_output_matches_file",
+        cat_wasm_output_matches_file,
+    ),
+    ("m3_invalid_path_returns_noent", invalid_path_returns_noent),
+    (
+        "m3_fuel_exhaustion_terminates_cleanly",
+        fuel_exhaustion_terminates_cleanly,
     ),
 ];
 
@@ -492,6 +511,181 @@ fn speculative_pool_exhaustion_is_an_error() -> TestResult {
     ensure!(
         DEFAULT_DOMAIN_FRAMES * 2 == DEFAULT_CAP_FRAMES,
         "test assumes two domains fill the pool"
+    );
+    Ok(())
+}
+
+// ---- M3 ------------------------------------------------------------------
+
+/// Run a raw program to completion and return its exit code.
+fn run_raw(program: &[u8], regs: [u64; 3]) -> Result<u64, String> {
+    with_scheduler(|| {
+        let id = proc::spawn_regs(program, regs, Class::Normal)
+            .map_err(|e| alloc::format!("spawn: {e:?}"))?;
+        let reason = wait_exit(id, 1000);
+        let _ = stop_and_collect(id);
+        match reason {
+            Some(ExitReason::Exited(code)) => Ok(code),
+            other => Err(alloc::format!("program ended with {other:?}")),
+        }
+    })
+}
+
+fn syscalls_enforce_rights() -> TestResult {
+    use jako_abi::{Errno, handles};
+    let probe = |h: jako_abi::Handle, ptr: u64| run_raw(user::SYSPROBE, [u64::from(h.0), ptr, 0]);
+    // The console handle carries WRITE: writing one byte of the program's own
+    // code succeeds (returns 1, so the exit code is -1). Offset 12 is 0x48 'H'.
+    ensure!(
+        probe(handles::CONSOLE, proc::CODE_BASE + 12)? == (-1i64) as u64,
+        "write to console failed"
+    );
+    // The root directory handle is READ-only: write must be refused.
+    let e = probe(handles::ROOT, proc::CODE_BASE)?;
+    ensure!(
+        e == Errno::Perm as u64,
+        "write via ROOT returned {e}, expected Perm"
+    );
+    // A handle that doesn't exist.
+    let e = probe(jako_abi::Handle(42), proc::CODE_BASE)?;
+    ensure!(e == Errno::BadHandle as u64, "bad handle returned {e}");
+    // A kernel address as the buffer: user-permission check must say Fault.
+    let e = probe(handles::CONSOLE, 0xFFFF_8000_0000_0000)?;
+    ensure!(
+        e == Errno::Fault as u64,
+        "kernel pointer returned {e}, expected Fault"
+    );
+    let e = probe(handles::CONSOLE, 0x7000_0000)?; // unmapped user page
+    ensure!(
+        e == Errno::Fault as u64,
+        "unmapped pointer returned {e}, expected Fault"
+    );
+    Ok(())
+}
+
+fn elf_loader_rejects_bad_images() -> TestResult {
+    let r = proc::spawn_elf(b"\x7fELF but not really", "", Class::Normal);
+    ensure!(
+        matches!(r, Err(proc::SpawnError::Elf(_))),
+        "garbage ELF: {r:?}"
+    );
+    let wasm = vfs::read_file("/bin/hello.wasm").ok_or("no /bin/hello.wasm")?;
+    let r = proc::spawn_elf(wasm, "", Class::Normal);
+    ensure!(
+        matches!(r, Err(proc::SpawnError::Elf(_))),
+        "wasm as ELF: {r:?}"
+    );
+    Ok(())
+}
+
+struct WasmRun {
+    exit: ExitReason,
+    output: Vec<u8>,
+    last_error: Option<jako_abi::Errno>,
+    ticks: u64,
+}
+
+/// Run `/sbin/wasmrt` with `args` and collect the result.
+fn run_wasm(args: &str) -> Result<WasmRun, String> {
+    let runtime = vfs::read_file("/sbin/wasmrt").ok_or("no /sbin/wasmrt in the initramfs")?;
+    with_scheduler(|| {
+        let start = proc::ticks();
+        let id = proc::spawn_elf(runtime, args, Class::Normal)
+            .map_err(|e| alloc::format!("spawn_elf: {e:?}"))?;
+        let exit = wait_exit(id, 60_000).ok_or("wasmrt did not finish within 60 s")?;
+        let ticks = proc::ticks() - start;
+        let p = proc::collect(id).ok_or("process record vanished")?;
+        Ok(WasmRun {
+            exit,
+            output: p.output,
+            last_error: p.last_error,
+            ticks,
+        })
+    })
+}
+
+fn hello_wasm_prints() -> TestResult {
+    let r = run_wasm("/bin/hello.wasm")?;
+    print!("({} ms) ", r.ticks);
+    ensure!(
+        r.exit == ExitReason::Exited(0),
+        "hello ended with {:?}, output {:?}",
+        r.exit,
+        String::from_utf8_lossy(&r.output)
+    );
+    ensure!(
+        r.output == b"Hello from WASM on Jako!\n",
+        "output was {:?}",
+        String::from_utf8_lossy(&r.output)
+    );
+    Ok(())
+}
+
+fn cat_wasm_output_matches_file() -> TestResult {
+    let expected = vfs::read_file("/etc/motd").ok_or("no /etc/motd")?;
+    let r = run_wasm("/bin/cat.wasm /etc/motd")?;
+    print!("({} bytes, {} ms) ", r.output.len(), r.ticks);
+    ensure!(
+        r.exit == ExitReason::Exited(0),
+        "cat ended with {:?}: {:?}",
+        r.exit,
+        String::from_utf8_lossy(&r.output)
+    );
+    ensure!(
+        r.output == expected,
+        "cat output differs from /etc/motd: {:?}",
+        String::from_utf8_lossy(&r.output)
+    );
+    Ok(())
+}
+
+fn invalid_path_returns_noent() -> TestResult {
+    // Kernel view: the lookup itself fails with the documented errno.
+    let fs = vfs::get().ok_or("no initramfs")?;
+    let e = fs.lookup(jako_fs::Ino::ROOT, "/no/such/file");
+    ensure!(e == Err(jako_abi::Errno::NoEnt), "lookup returned {e:?}");
+    ensure!(
+        jako_abi::Errno::NoEnt.to_return() == (-8i64) as u64,
+        "NoEnt is not -8 on the wire"
+    );
+    // End to end: sys::OPEN returned NoEnt, and the app saw WASI ENOENT (44).
+    let r = run_wasm("/bin/cat.wasm /no/such/file")?;
+    let out = String::from_utf8_lossy(&r.output);
+    ensure!(
+        r.exit == ExitReason::Exited(1),
+        "cat ended with {:?}: {out:?}",
+        r.exit
+    );
+    ensure!(
+        r.last_error == Some(jako_abi::Errno::NoEnt),
+        "kernel recorded {:?}",
+        r.last_error
+    );
+    ensure!(
+        out == "cat: /no/such/file: errno 44\n",
+        "output was {out:?}"
+    );
+    Ok(())
+}
+
+fn fuel_exhaustion_terminates_cleanly() -> TestResult {
+    let refs_before = arch::mm::referenced_frames();
+    let r = run_wasm("--fuel=1000000 /bin/spin.wasm")?;
+    let out = String::from_utf8_lossy(&r.output);
+    print!("({} ms) ", r.ticks);
+    ensure!(
+        r.exit == ExitReason::Exited(jako_abi::exit::OUT_OF_FUEL),
+        "spin ended with {:?}: {out:?}",
+        r.exit
+    );
+    ensure!(
+        out == "wasmrt: /bin/spin.wasm: out of fuel\n",
+        "output was {out:?}"
+    );
+    let refs_after = arch::mm::referenced_frames();
+    ensure!(
+        refs_after == refs_before,
+        "user frames leaked: {refs_before} -> {refs_after}"
     );
     Ok(())
 }

@@ -14,10 +14,12 @@ mod console;
 // Until M3 boots a first user program, only the boot tests spawn processes.
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod proc;
+mod syscall;
 #[cfg(feature = "test-boot")]
 mod tests;
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod user;
+mod vfs;
 
 arch::entry_point!(kernel_main);
 
@@ -53,6 +55,10 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     if let Err(e) = proc::init() {
         panic!("process layer init failed: {e:?}");
     }
+    match vfs::init() {
+        Ok(nodes) => println!("jako: initramfs mounted ({nodes} inodes)"),
+        Err(e) => println!("jako: no initramfs: {e:?}"),
+    }
 
     #[cfg(feature = "test-boot")]
     tests::run();
@@ -61,10 +67,37 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     {
         arch::timer::start_periodic(TICK_HZ);
         arch::cpu::enable_interrupts();
-        println!("jako: scheduler running at {TICK_HZ} Hz; boot thread sleeping");
+        println!("jako: scheduler running at {TICK_HZ} Hz");
+        run_first_program();
         loop {
             proc::sleep_ticks(u64::from(TICK_HZ) * 3600);
         }
+    }
+}
+
+/// Run the first user program (`/sbin/wasmrt /bin/hello.wasm`) to
+/// completion. This is a stand-in for a real init process.
+#[cfg(not(feature = "test-boot"))]
+fn run_first_program() {
+    const ARGS: &str = "/bin/hello.wasm";
+    let Some(runtime) = vfs::read_file("/sbin/wasmrt") else {
+        println!("jako: no /sbin/wasmrt; nothing to run");
+        return;
+    };
+    let id = match proc::spawn_elf(runtime, ARGS, jako_core::sched::Class::Normal) {
+        Ok(id) => id,
+        Err(e) => {
+            println!("jako: starting /sbin/wasmrt failed: {e:?}");
+            return;
+        }
+    };
+    loop {
+        if let Some((reason, _)) = proc::with_process(id, |p| p.exit).flatten() {
+            println!("jako: /sbin/wasmrt {ARGS}: {reason:?}");
+            let _ = proc::collect(id);
+            return;
+        }
+        proc::sleep_ticks(10);
     }
 }
 

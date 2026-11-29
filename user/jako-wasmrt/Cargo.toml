@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-wasmrt"
+description = "The ring-3 WebAssembly runtime: runs WASI modules from the filesystem on wasmi via jako-wasm."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "wasmrt"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+jako-abi = { path = "../../crates/jako-abi" }
+jako-rt = { path = "../jako-rt" }
+jako-wasm = { path = "../../crates/jako-wasm" }
+
+[lints]
+workspace = true

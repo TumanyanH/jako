@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-fs"
+description = "Portable read-only filesystem: ustar initramfs reader/writer, inode tree, capability-safe path resolution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+jako-abi = { path = "../jako-abi" }
+
+[lints]
+workspace = true

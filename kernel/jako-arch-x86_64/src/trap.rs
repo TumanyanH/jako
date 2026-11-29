@@ -257,7 +257,7 @@ impl SyscallFrame<'_> {
 }
 
 /// An exception raised by user-mode code that the frame layer could not resolve.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserFault {
     /// Exception vector.
     pub vector: u64,

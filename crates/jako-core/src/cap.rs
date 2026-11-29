@@ -98,6 +98,20 @@ impl<O> HandleTable<O> {
         }
     }
 
+    /// Mutable access to the object behind `h`, requiring `required` rights.
+    pub fn get_mut(&mut self, h: Handle, required: Rights) -> Result<&mut O, CapError> {
+        let cap = self
+            .slots
+            .get_mut(h.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or(CapError::BadHandle)?;
+        if cap.rights.contains(required) {
+            Ok(&mut cap.object)
+        } else {
+            Err(CapError::Perm)
+        }
+    }
+
     /// Rights held through `h`.
     pub fn rights(&self, h: Handle) -> Result<Rights, CapError> {
         self.cap(h).map(|c| c.rights)

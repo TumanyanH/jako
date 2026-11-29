@@ -10,6 +10,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jako-abi = { path = "../jako-abi" }
+wasmi = { version = "2.0.4", default-features = false, features = ["validate", "libm", "portable-dispatch"] }
+
+[dev-dependencies]
+jako-fs = { path = "../jako-fs" }
+wat = "1"
 
 [lints]
 workspace = true

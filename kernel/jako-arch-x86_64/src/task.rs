@@ -139,21 +139,21 @@ fn install(thread: Thread, rsp: u64) -> Result<ThreadId, TaskError> {
 }
 
 /// Create a user thread in `space` that starts at `entry` with stack pointer
-/// `user_stack` and `arg` in `rdi`. It does not run until switched to.
+/// `user_stack` and `args` in `rdi`, `rsi`, `rdx`. It does not run until switched to.
 pub fn spawn_user(
     space: &AddressSpace,
     entry: u64,
     user_stack: u64,
-    arg: u64,
+    args: [u64; 3],
 ) -> Result<ThreadId, TaskError> {
     let stack = KernelStack::new(KSTACK_PAGES).map_err(|_| TaskError::OutOfMemory)?;
     let frame = TrapFrame {
         rax: 0,
         rbx: 0,
         rcx: 0,
-        rdx: 0,
-        rsi: 0,
-        rdi: arg,
+        rdx: args[2],
+        rsi: args[1],
+        rdi: args[0],
         rbp: 0,
         r8: 0,
         r9: 0,

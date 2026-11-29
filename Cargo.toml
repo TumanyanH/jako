@@ -8,6 +8,7 @@ members = [
     "crates/jako-abi",
     "crates/jako-mm",
     "crates/jako-core",
+    "crates/jako-fs",
     "crates/jako-intent-graph",
     "crates/jako-learner",
     "crates/jako-analyzer",
@@ -16,6 +17,11 @@ members = [
     "crates/jako-wasm",
     "crates/jako-intent-api",
     "tools/jako-trace-harness",
+    "user/jako-rt",
+    "user/jako-wasmrt",
+    "apps/hello",
+    "apps/cat",
+    "apps/spin",
     "xtask",
 ]
 # Plain `cargo build` / `cargo test` on the host builds only the portable crates
@@ -26,6 +32,7 @@ default-members = [
     "crates/jako-abi",
     "crates/jako-mm",
     "crates/jako-core",
+    "crates/jako-fs",
     "crates/jako-intent-graph",
     "crates/jako-learner",
     "crates/jako-analyzer",
@@ -58,3 +65,24 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 debug = true
+
+# Everything that goes into the initramfs (the runtime and WASM apps): small,
+# stripped, fully optimized.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+debug = false
+strip = true
+lto = true
+codegen-units = 1
+
+# The interpreter is unusably slow unoptimized (and ring-3 / QEMU runs are
+# slower still), so optimize it even in dev and test builds.
+[profile.dev.package.wasmi]
+opt-level = 2
+[profile.dev.package.wasmi_core]
+opt-level = 2
+[profile.dev.package.wasmi_ir]
+opt-level = 2
+[profile.dev.package.wasmparser]
+opt-level = 2

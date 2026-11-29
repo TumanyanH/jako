@@ -10,13 +10,22 @@ use std::time::{Duration, Instant};
 mod spdx;
 
 const KERNEL_TARGET: &str = "x86_64-unknown-none";
+/// Native user programs use the same target. Its default `code-model=kernel`
+/// (sign-extended 32-bit absolute addresses) also covers user code linked
+/// below 2 GiB, and it must match the prebuilt `core`/`alloc` under LTO. Only
+/// the kernel's link script and flags are kept out (see `build_runtime`).
+const USER_TARGET: &str = "x86_64-unknown-none";
+const USER_RUSTFLAGS: &str = "-C relocation-model=static -C force-frame-pointers=yes";
+const WASM_TARGET: &str = "wasm32-wasip1";
+/// WASM apps built into the initramfs (`/bin/<name>.wasm`).
+const WASM_APPS: &[&str] = &["hello", "cat", "spin"];
 const KERNEL_CRATE: &str = "jako-kernel";
 /// Limine major version this tree is tested with (OPEN-06).
 const LIMINE_MAJOR: &str = "12";
 /// Exit status QEMU reports when the kernel writes `ExitCode::Success` (0x10)
 /// to isa-debug-exit: `(0x10 << 1) | 1`.
 const QEMU_SUCCESS: i32 = 33;
-const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 /// The kernel must print exactly this line on the serial console.
 const BOOT_BANNER: &str = "Jako";
 
@@ -25,7 +34,8 @@ usage: cargo xtask <command> [options]
 
 commands:
   build        build the kernel for x86_64-unknown-none
-  iso          build the kernel and a BIOS+UEFI bootable ISO
+  iso          build the kernel, runtime, WASM apps, initramfs and a BIOS+UEFI ISO
+  initramfs    build only build/initramfs.tar
   run          build the ISO and boot it in QEMU (serial on stdio, Ctrl-A X to quit)
   test-boot    headless boot test under BIOS and UEFI; pass = banner + success exit
   test-host    cargo test for the portable crates
@@ -78,6 +88,7 @@ fn main() -> ExitCode {
     let result = match cmd.as_str() {
         "build" => build_kernel(&opts, false).map(|p| println!("kernel: {}", p.display())),
         "iso" => build_iso(&opts, false).map(|p| println!("iso: {}", p.display())),
+        "initramfs" => build_initramfs().map(|p| println!("initramfs: {}", p.display())),
         "run" => run(&opts),
         "test-boot" => test_boot(&opts),
         "test-host" => test_host(),
@@ -168,9 +179,120 @@ fn copy(from: &Path, to: &Path) -> Result {
         .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))
 }
 
+/// Build the ring-3 WASM runtime as a static user-space ELF.
+///
+/// A separate target dir and `RUSTFLAGS` keep the kernel's `code-model=kernel`
+/// flags (from `.cargo/config.toml`) away from user code.
+fn build_runtime() -> Result<PathBuf> {
+    let target_dir = root().join("target/user");
+    run_cmd(
+        cargo()
+            .args([
+                "build",
+                "-p",
+                "jako-wasmrt",
+                "--profile",
+                "dist",
+                "--target",
+                USER_TARGET,
+            ])
+            .env("RUSTFLAGS", USER_RUSTFLAGS)
+            .env("CARGO_TARGET_DIR", &target_dir),
+    )?;
+    Ok(target_dir.join(USER_TARGET).join("dist").join("wasmrt"))
+}
+
+/// Build the example WASI apps.
+fn build_apps() -> Result<Vec<(String, PathBuf)>> {
+    let mut cmd = cargo();
+    cmd.args(["build", "--profile", "dist", "--target", WASM_TARGET]);
+    for app in WASM_APPS {
+        cmd.args(["-p", &format!("jako-app-{app}")]);
+    }
+    run_cmd(&mut cmd)?;
+    Ok(WASM_APPS
+        .iter()
+        .map(|a| {
+            (
+                a.to_string(),
+                root()
+                    .join("target")
+                    .join(WASM_TARGET)
+                    .join("dist")
+                    .join(format!("{a}.wasm")),
+            )
+        })
+        .collect())
+}
+
+/// Collect files under `dir` as (archive path, bytes), sorted.
+fn collect_tree(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> Result {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if entry.path().is_dir() {
+            collect_tree(&entry.path(), &path, out)?;
+        } else {
+            out.push((
+                path,
+                fs::read(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build `build/initramfs.tar`:
+/// - `initramfs/` from the source tree;
+/// - `/sbin/wasmrt`;
+/// - `/bin/*.wasm`.
+fn build_initramfs() -> Result<PathBuf> {
+    let runtime = build_runtime()?;
+    let apps = build_apps()?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    collect_tree(&root().join("initramfs"), "", &mut files)?;
+    files.push((
+        "sbin/wasmrt".into(),
+        fs::read(&runtime).map_err(|e| format!("{}: {e}", runtime.display()))?,
+    ));
+    for (name, path) in apps {
+        files.push((
+            format!("bin/{name}.wasm"),
+            fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+        ));
+    }
+    files.sort();
+    let entries: Vec<jako_fs::tar::Entry<'_>> = files
+        .iter()
+        .map(|(p, d)| jako_fs::tar::Entry::file(p, d))
+        .collect();
+    let archive = jako_fs::tar::write(&entries).map_err(|e| format!("writing initramfs: {e:?}"))?;
+    // Self-check: the kernel's parser must accept what we wrote.
+    jako_fs::Fs::from_tar(&archive).map_err(|e| format!("initramfs does not parse: {e:?}"))?;
+    let out = root().join("build/initramfs.tar");
+    fs::create_dir_all(root().join("build")).map_err(|e| format!("mkdir build: {e}"))?;
+    fs::write(&out, &archive).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!(
+        "initramfs: {} files, {} KiB",
+        files.len(),
+        archive.len() / 1024
+    );
+    Ok(out)
+}
+
 /// Assemble a hybrid BIOS+UEFI ISO, following Limine's USAGE.md.
 fn build_iso(opts: &Opts, test_boot: bool) -> Result<PathBuf> {
     let kernel = build_kernel(opts, test_boot)?;
+    let initramfs = build_initramfs()?;
     let limine = env_or("JAKO_LIMINE", "limine");
     let limine_dir = PathBuf::from(env_or("JAKO_LIMINE_DIR", "/usr/share/limine"));
     check_limine_version(&limine)?;
@@ -191,6 +313,7 @@ fn build_iso(opts: &Opts, test_boot: bool) -> Result<PathBuf> {
     }
 
     copy(&kernel, &iso_root.join("boot").join(KERNEL_CRATE))?;
+    copy(&initramfs, &iso_root.join("boot/initramfs.tar"))?;
     copy(
         &root().join("kernel/jako-arch-x86_64/limine.conf"),
         &boot_limine.join("limine.conf"),
@@ -307,7 +430,8 @@ fn boot_once(iso: &Path, firmware: Firmware) -> Result {
         }
     };
 
-    let serial = fs::read_to_string(&log_path).unwrap_or_default();
+    // Lossy: user programs may write arbitrary bytes to the console.
+    let serial = String::from_utf8_lossy(&fs::read(&log_path).unwrap_or_default()).into_owned();
     let elapsed = start.elapsed().as_secs_f32();
     println!(
         "--- serial ({firmware:?}, {elapsed:.1}s) ---\n{}\n---",
@@ -374,8 +498,14 @@ fn test_boot(opts: &Opts) -> Result {
 }
 
 fn test_host() -> Result {
+    // Build the real WASM apps so jako-wasm can run them on the host too.
+    let apps = build_apps()?;
+    let dir = apps
+        .first()
+        .and_then(|(_, p)| p.parent().map(Path::to_path_buf))
+        .ok_or("no WASM apps")?;
     // default-members = the portable crates + xtask.
-    run_cmd(cargo().arg("test"))
+    run_cmd(cargo().arg("test").env("JAKO_WASM_APPS", dir))
 }
 
 fn ci(opts: &Opts) -> Result {
@@ -407,6 +537,30 @@ fn ci(opts: &Opts) -> Result {
         "-D",
         "warnings",
     ]))?;
+    // User-space runtime (same flags as `build_runtime`) and the WASM apps.
+    run_cmd(
+        cargo()
+            .args([
+                "clippy",
+                "-p",
+                "jako-rt",
+                "-p",
+                "jako-wasmrt",
+                "--target",
+                USER_TARGET,
+                "--",
+                "-D",
+                "warnings",
+            ])
+            .env("RUSTFLAGS", USER_RUSTFLAGS)
+            .env("CARGO_TARGET_DIR", root().join("target/user")),
+    )?;
+    let mut apps = cargo();
+    apps.args(["clippy", "--target", WASM_TARGET]);
+    for app in WASM_APPS {
+        apps.args(["-p", &format!("jako-app-{app}")]);
+    }
+    run_cmd(apps.args(["--", "-D", "warnings"]))?;
     run_cmd(cargo().args(["deny", "check", "licenses", "bans", "sources"]))?;
     test_host()?;
     test_boot(opts)

@@ -81,7 +81,7 @@ The crates `jako-speculation`, `jako-recovery`, `jako-learner`, `jako-intent-gra
 
 ## Rules for `unsafe`
 
-1. **`unsafe` is allowed only in `jako-arch-*` crates.** Every other crate declares `#![forbid(unsafe_code)]`.
+1. **`unsafe` is allowed only in `jako-arch-*` crates (kernel) and in `user/jako-rt` (user space).** Every other crate declares `#![forbid(unsafe_code)]`.
 2. Every `unsafe` block has a `// SAFETY:` comment directly above it, explaining why each invariant holds (`clippy::undocumented_unsafe_blocks` is denied). One unsafe operation per block (`clippy::multiple_unsafe_ops_per_block`).
 3. Every `unsafe fn` has a `# Safety` doc section listing the caller's obligations. `unsafe_op_in_unsafe_fn` is denied.
 4. Unsafe code never leaks out of the arch crate. Each unsafe operation is wrapped in a safe API whose soundness doesn't depend on its callers. The safe traits are defined in `jako-hal`.
