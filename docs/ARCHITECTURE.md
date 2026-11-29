@@ -92,6 +92,7 @@ flowchart TB
 | `jako-hal` | lib | yes | Safe traits: `PageTable`, `FrameAlloc`, `InterruptController`, `Timer`, `CpuLocal`, `UserContext`. |
 | `jako-arch-x86_64` | lib | no | Limine handoff, 4-level paging, GDT/TSS/IDT, LAPIC/IOAPIC, TSC/HPET, context switch, user entry. |
 | `jako-abi` | lib | yes | Syscall numbers, `Errno`, handles, rights. `MIT OR Apache-2.0`. |
+| `jako-core` | lib | yes | Scheduler policy (classes, run queues) and capability handle tables (ADR-0010). |
 | `jako-mm` | lib | yes | Memory-management algorithms: frame allocator now; COW refcounts and speculative quota pools later (ADR-0009). |
 | `jako-intent-graph` | lib | yes | Graph types and serialization. |
 | `jako-learner` | lib | yes | Trace processing and predictors. |
@@ -108,6 +109,7 @@ Changes from the initial proposal:
 - **Added `jako-abi`**, a stable, permissively licensed uapi analogue.
 - **Added `jako-wasm`**, to isolate the engine choice.
 - **Added `jako-mm`** (in M1), so allocation algorithms are host-testable safe code (ADR-0009).
+- **Added `jako-core`** (in M2), for the scheduler policy and capability tables (ADR-0010).
 - **Added `jako-trace-harness`.**
 - **No separate sandbox crate.** COW sandboxes are a kernel VM feature exposed to `jako-speculation` through a trait, which keeps the engine host-testable.
 

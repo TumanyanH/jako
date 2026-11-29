@@ -11,8 +11,13 @@ use jako_arch_x86_64 as arch;
 
 #[macro_use]
 mod console;
+// Until M3 boots a first user program, only the boot tests spawn processes.
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+mod proc;
 #[cfg(feature = "test-boot")]
 mod tests;
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+mod user;
 
 arch::entry_point!(kernel_main);
 
@@ -45,6 +50,10 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         arch::timer::lapic_timer_hz() / 1_000
     );
 
+    if let Err(e) = proc::init() {
+        panic!("process layer init failed: {e:?}");
+    }
+
     #[cfg(feature = "test-boot")]
     tests::run();
 
@@ -52,8 +61,10 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     {
         arch::timer::start_periodic(TICK_HZ);
         arch::cpu::enable_interrupts();
-        println!("jako: timer running at {TICK_HZ} Hz; idle");
-        arch::cpu::idle_forever()
+        println!("jako: scheduler running at {TICK_HZ} Hz; boot thread sleeping");
+        loop {
+            proc::sleep_ticks(u64::from(TICK_HZ) * 3600);
+        }
     }
 }
 

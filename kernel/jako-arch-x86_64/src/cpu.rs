@@ -85,6 +85,9 @@ pub(crate) fn invlpg(virt: u64) {
 pub(crate) enum Msr {
     ApicBase = 0x1B,
     Efer = 0xC000_0080,
+    Star = 0xC000_0081,
+    Lstar = 0xC000_0082,
+    Fmask = 0xC000_0084,
 }
 
 pub(crate) fn read_msr(msr: Msr) -> u64 {
@@ -105,4 +108,33 @@ pub(crate) unsafe fn write_msr(msr: Msr, value: u64) {
     unsafe {
         asm!("wrmsr", in("ecx") msr as u32, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags))
     }
+}
+
+/// Load a new page-table root.
+///
+/// # Safety
+/// `root` must be the physical address of a valid PML4 whose kernel half
+/// matches the kernel's (as every `AddressSpace` root does), so the code and
+/// stack currently running stay mapped.
+pub(crate) unsafe fn write_cr3(root: u64) {
+    // SAFETY: the caller guarantees the new tables map the running kernel.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) }
+}
+
+/// Flush all non-global TLB entries by reloading CR3.
+pub(crate) fn reload_cr3() {
+    let root = read_cr3();
+    // SAFETY: reloading the current root keeps every mapping as it is.
+    unsafe { write_cr3(root) }
+}
+
+/// Run `f` with interrupts disabled, restoring the previous state afterwards.
+pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let were_enabled = interrupts_enabled();
+    disable_interrupts();
+    let result = f();
+    if were_enabled {
+        enable_interrupts();
+    }
+    result
 }

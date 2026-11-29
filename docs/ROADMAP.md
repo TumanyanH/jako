@@ -42,14 +42,30 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - (d) a stack overflow lands on the double-fault IST, not a triple fault;
   - (e) 1 kHz timer ticks counted over 1 s of TSC time, within ±5%.
 
-## M2 — Processes, scheduler, copy-on-write
-- Address spaces, ring-3 entry and exit, a minimal syscall entry (`syscall`/`sysret`), and capability handle tables.
-- Scheduler with the `Interactive`, `Normal`, `Background` and `Speculative` classes.
-- COW fork and snapshot using a software PTE bit and per-frame refcounts. A speculative frame pool with a hard cap.
+## M2 — Processes, scheduler, copy-on-write ✅ (2026-11-29)
+- **Address spaces and user mode:**
+  - per-process address spaces sharing a pre-populated kernel half;
+  - ring-3 entry through `iretq`;
+  - `syscall` entry that joins the common trap path and returns with `iretq` (ADR-0012);
+  - context switching between per-thread kernel stacks;
+  - TSS.RSP0 updated on every switch.
+- **Scheduler and capabilities:**
+  - the `Interactive`, `Normal`, `Background` and `Speculative` classes, in strict priority, round-robin within a class with a 10 ms quantum;
+  - sleeping, exit, kill, and reaping of dead threads;
+  - user faults terminate only the faulting process;
+  - capability handle tables with rights, attenuation and generation counters.
+  - The policy and the tables live in the portable `jako-core` (ADR-0010).
+- **COW and memory:**
+  - COW snapshots using a software PTE bit and per-frame refcounts (`jako-mm`). Both user-mode write faults and kernel-side writes break sharing;
+  - a speculative frame pool with a hard global cap (32 MiB) and per-domain quotas (`jako-mm::QuotaPool`).
+- **Not done yet:**
+  - syscalls don't check handles yet (M3);
+  - TSC-deadline timer mode, moved to M6, where preemption latency is measured;
+  - single CPU only (see DECISIONS OPEN-14).
 - **Done when:** in-kernel tests pass. They cover:
   - (a) two ring-3 processes are preempted round-robin, and both make progress;
   - (b) COW: the parent writes after `snapshot()`, the snapshot still reads the old bytes, and once both are dropped every frame refcount is back at baseline;
-  - (c) a scheduler trace assertion: a `Speculative` task is never dispatched while a `Normal` task is runnable on that core;
+  - (c) a scheduler trace assertion: a `Speculative` task is never dispatched while a `Normal` task is runnable on that core. The Normal task runs for about 100 ms (many quanta), so FIFO order alone could not pass. The test was checked to fail when the "speculative" task is given class `Normal`;
   - (d) speculative pool exhaustion returns `Err(OutOfQuota)`, without a panic.
 
 ## M3 — WASM runtime and syscall interface

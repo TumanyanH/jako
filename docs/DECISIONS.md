@@ -63,6 +63,19 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Decision:** Allocation algorithms are written in safe, `no_std` Rust over plain slices in `crates/jako-mm`. That covers the frame allocator now, and later COW refcounts and speculative quota pools. They are unit-tested on the host. `jako-arch-x86_64` supplies the backing memory (HHDM pointers) and the `GlobalAlloc` implementation, because those need `unsafe`.
 - **Why:** this keeps the unsafe frame layer small and makes the parts most likely to have logic bugs testable with `cargo test`.
 
+### ADR-0010 — Portable `jako-core` crate for scheduler policy and capability tables
+- **Status:** Decided (2026-11-29, during M2).
+- **Decision:** `crates/jako-core` holds the scheduler (classes, run queues, quantum, a priority-violation counter) and capability handle tables. Both are safe `no_std` code with host tests, including randomized invariant tests. The kernel crate only wires them to threads, timers and syscalls.
+
+### ADR-0011 — The frame layer owns thread mechanics; the kernel owns policy
+- **Status:** Decided (2026-11-29, during M2).
+- **Decision:** `jako-arch-x86_64::task` owns kernel stacks, saved contexts and the switch itself (`spawn_user`, `spawn_kernel`, `switch_to`, `exit_current`, `kill`, `reap`). The kernel decides *which* thread runs and calls `switch_to`. Threads keep their `AddressSpace` alive through a reference-counted handle, so safe kernel code can't free page tables a thread might still run on. This mirrors Asterinas OSTD's task/scheduler split.
+
+### ADR-0012 — Return from `syscall` via `iretq`
+- **Status:** Decided (2026-11-29, during M2).
+- **Decision:** The `syscall` entry stub builds an interrupt-shaped frame and joins the common trap path, so syscalls, interrupts and exceptions share one frame layout and one return path.
+- **Trade-off:** slower than `sysret`, but it avoids the non-canonical-RCX `sysret` pitfall on Intel CPUs. Revisit when syscall latency is measured.
+
 ---
 
 ## Open (each has a recommendation)
@@ -110,6 +123,15 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 
 ### OPEN-12 — Default confidence threshold and adaptation
 - **Recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.
+
+### OPEN-14 — SMP
+- **Current state (M2):** a single CPU is assumed. Supporting more CPUs needs:
+  - per-CPU data, via GS and `swapgs`;
+  - per-space page-table locks;
+  - TLB shootdowns;
+  - per-CPU run queues;
+  - per-CPU syscall scratch slots.
+- **Recommendation:** add SMP after M3 and before M6. Core scheduling for trust domains (ARCHITECTURE §8) needs it.
 
 ### OPEN-13 — Repository hosting and CI
 - **Open:** where the public repository and CI live. `repository` in `Cargo.toml` is a placeholder.

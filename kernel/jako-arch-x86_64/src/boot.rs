@@ -86,9 +86,10 @@ fn fatal(message: core::fmt::Arguments<'_>) -> ! {
 /// 2. protocol check;
 /// 3. CPU tables (GDT/TSS, IDT), so faults are reported from here on;
 /// 4. legacy PIC off;
-/// 5. memory (frames, heap, NX);
-/// 6. LAPIC;
-/// 7. time calibration.
+/// 5. memory (frames, refcounts, heap, NX, shared kernel half);
+/// 6. `syscall` and the boot thread;
+/// 7. LAPIC;
+/// 8. time calibration.
 ///
 /// Interrupts stay disabled; the kernel enables them.
 #[doc(hidden)]
@@ -117,6 +118,14 @@ pub fn init() -> BootInfo {
         Ok(memory) => memory,
         Err(e) => fatal(format_args!("memory init failed: {e:?}")),
     };
+
+    if let Err(e) = crate::mm::paging::prepopulate_kernel_half() {
+        fatal(format_args!(
+            "preparing shared kernel page tables failed: {e:?}"
+        ));
+    }
+    crate::syscall::init();
+    crate::task::init();
 
     if let Err(e) = crate::apic::init() {
         fatal(format_args!("mapping the local APIC failed: {e:?}"));

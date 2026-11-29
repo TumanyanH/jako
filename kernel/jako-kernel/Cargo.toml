@@ -22,6 +22,9 @@ test-boot = []
 jako-arch-x86_64 = { path = "../jako-arch-x86_64" }
 
 [dependencies]
+jako-abi = { path = "../../crates/jako-abi" }
+jako-core = { path = "../../crates/jako-core" }
+jako-mm = { path = "../../crates/jako-mm" }
 
 [lints]
 workspace = true

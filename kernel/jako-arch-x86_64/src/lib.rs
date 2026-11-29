@@ -5,6 +5,8 @@
 //! wrapped in a safe API before leaving the crate. See CONTRIBUTING.md.
 #![no_std]
 
+extern crate alloc;
+
 mod apic;
 pub mod boot;
 pub mod cpu;
@@ -15,6 +17,8 @@ mod port;
 pub mod qemu;
 pub mod serial;
 pub mod sync;
+mod syscall;
+pub mod task;
 pub mod timer;
 pub mod trap;
 

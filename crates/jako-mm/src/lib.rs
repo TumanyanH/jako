@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Portable memory-management algorithms: physical frame allocation (later: COW refcounts, speculative quota pools).
+//! Portable memory-management algorithms: frame allocation, COW refcounts, speculative quota pools.
 //!
 //! Everything here is safe Rust over plain slices. The frame layer
 //! (`jako-arch-*`) supplies the backing memory and does the unsafe parts.
@@ -13,8 +13,12 @@
 )]
 
 pub mod frame;
+pub mod quota;
+pub mod refcount;
 
 pub use frame::{BitmapFrameAllocator, FrameError, Pfn};
+pub use quota::{DomainId, QuotaError, QuotaPool, QuotaScope};
+pub use refcount::{FrameRefcounts, RefcountError};
 
 /// Size of a base page / physical frame.
 pub const PAGE_SIZE: u64 = 4096;

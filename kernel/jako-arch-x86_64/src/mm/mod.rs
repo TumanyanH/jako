@@ -8,6 +8,8 @@
 pub mod heap;
 pub mod paging;
 pub(crate) mod probe;
+pub mod space;
+pub mod speculative;
 pub mod stack;
 
 pub use probe::{Fault, probe_read_u8};
@@ -15,7 +17,7 @@ pub use probe::{Fault, probe_read_u8};
 use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicU64, Ordering};
 use jako_mm::frame::words_for;
-use jako_mm::{BitmapFrameAllocator, PAGE_SIZE, Pfn};
+use jako_mm::{BitmapFrameAllocator, FrameRefcounts, PAGE_SIZE, Pfn, RefcountError};
 use limine::memory_map::{Entry, EntryType};
 
 /// Frames below 1 MiB are never handed out. They are kept for real-mode
@@ -24,6 +26,9 @@ const LOW_MEMORY_END: u64 = 0x10_0000;
 
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static FRAMES: IrqSpinLock<Option<BitmapFrameAllocator<'static>>> = IrqSpinLock::new(None);
+/// COW reference counts, one per tracked frame. Lock order: page-table
+/// `LOCK` -> `REFCOUNTS` -> `FRAMES`.
+static REFCOUNTS: IrqSpinLock<Option<FrameRefcounts<'static>>> = IrqSpinLock::new(None);
 
 /// Summary of physical memory after boot.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +48,8 @@ pub enum MmInitError {
     NoRoomForBitmap,
     /// The allocator rejected the memory map (overlapping or out-of-range entries).
     BadMemoryMap(jako_mm::FrameError),
+    /// No contiguous memory for the refcount table.
+    NoRoomForRefcounts,
 }
 
 /// Virtual address of physical address `phys` in the direct map.
@@ -99,13 +106,56 @@ pub(crate) fn init(entries: &[&Entry], hhdm: u64) -> Result<MemoryInfo, MmInitEr
         .reserve_range(Pfn::containing(bitmap_base), bitmap_bytes / PAGE_SIZE)
         .map_err(MmInitError::BadMemoryMap)?;
 
-    let info = MemoryInfo {
-        usable_bytes,
-        free_frames: frames.free_frames(),
-        tracked_frames,
-    };
     *FRAMES.lock() = Some(frames);
-    Ok(info)
+
+    // Refcount table: 2 bytes per tracked frame, from contiguous frames.
+    let rc_frames = (tracked_frames * 2).div_ceil(PAGE_SIZE).max(1);
+    let rc_base = alloc_frames(rc_frames, 1).ok_or(MmInitError::NoRoomForRefcounts)?;
+    // SAFETY: the frames were just allocated (so nothing else references them),
+    // are mapped by the HHDM, are 2-byte aligned, and are never freed. The
+    // slice therefore stays valid for the rest of the kernel's life.
+    let counts: &'static mut [u16] = unsafe {
+        core::slice::from_raw_parts_mut(phys_to_virt(rc_base) as *mut u16, tracked_frames as usize)
+    };
+    *REFCOUNTS.lock() = Some(FrameRefcounts::new(counts));
+
+    Ok(MemoryInfo {
+        usable_bytes,
+        free_frames: free_frame_count(),
+        tracked_frames,
+    })
+}
+
+fn with_refcounts<R>(
+    f: impl FnOnce(&mut FrameRefcounts<'static>) -> Result<R, RefcountError>,
+) -> Result<R, RefcountError> {
+    match REFCOUNTS.lock().as_mut() {
+        Some(rc) => f(rc),
+        None => Err(RefcountError::OutOfRange),
+    }
+}
+
+/// Increment the refcount of the frame at `phys`; returns the new count.
+pub(crate) fn ref_inc(phys: u64) -> Result<u16, RefcountError> {
+    with_refcounts(|rc| rc.inc(Pfn::containing(phys)))
+}
+
+/// Decrement the refcount of the frame at `phys`; returns the new count.
+pub(crate) fn ref_dec(phys: u64) -> Result<u16, RefcountError> {
+    with_refcounts(|rc| rc.dec(Pfn::containing(phys)))
+}
+
+/// Refcount of the frame at `phys`.
+pub fn refcount(phys: u64) -> Result<u16, RefcountError> {
+    with_refcounts(|rc| rc.get(Pfn::containing(phys)))
+}
+
+/// Number of frames currently referenced by some address space.
+pub fn referenced_frames() -> usize {
+    REFCOUNTS
+        .lock()
+        .as_ref()
+        .map_or(0, FrameRefcounts::referenced_frames)
 }
 
 /// Allocate `count` contiguous frames aligned to `align` frames. Returns the

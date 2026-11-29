@@ -5,11 +5,17 @@
 //! by exiting QEMU through isa-debug-exit: success only if every test passed.
 
 use crate::arch;
+use crate::arch::mm::space::{AddressSpace, UserPerms};
 use crate::arch::qemu::ExitCode;
+use crate::arch::task::ThreadId;
+use crate::proc::{self, ExitReason};
+use crate::user;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use jako_core::sched::Class;
+use jako_mm::DomainId;
 
 type TestResult = Result<(), String>;
 
@@ -21,7 +27,9 @@ macro_rules! ensure {
     };
 }
 
-const TESTS: &[(&str, fn() -> TestResult)] = &[
+type Test = (&'static str, fn() -> TestResult);
+
+const TESTS: &[Test] = &[
     (
         "heap_alloc_free_returns_to_baseline",
         heap_alloc_free_returns_to_baseline,
@@ -36,6 +44,23 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ),
     ("page_fault_reports_cr2", page_fault_reports_cr2),
     ("timer_ticks_at_1khz", timer_ticks_at_1khz),
+    (
+        "m2_two_processes_preempted_round_robin",
+        two_processes_preempted_round_robin,
+    ),
+    (
+        "m2_cow_snapshot_isolation_and_refcounts",
+        cow_snapshot_isolation_and_refcounts,
+    ),
+    ("m2_user_write_breaks_cow", user_write_breaks_cow),
+    (
+        "m2_speculative_never_runs_while_normal_runnable",
+        speculative_never_runs_while_normal_runnable,
+    ),
+    (
+        "m2_speculative_pool_exhaustion_is_an_error",
+        speculative_pool_exhaustion_is_an_error,
+    ),
 ];
 
 /// Run all tests, then the stack-overflow test, which ends the boot.
@@ -202,4 +227,271 @@ fn on_double_fault(info: &arch::trap::ExceptionInfo) -> ! {
         );
         arch::qemu::exit(ExitCode::Failure)
     }
+}
+
+// ---- M2 ------------------------------------------------------------------
+
+/// Run `f` with the 1 kHz scheduler tick active.
+fn with_scheduler<R>(f: impl FnOnce() -> R) -> R {
+    arch::timer::start_periodic(1000);
+    arch::cpu::enable_interrupts();
+    let r = f();
+    arch::cpu::disable_interrupts();
+    arch::timer::stop();
+    r
+}
+
+fn spawn(program: &[u8], arg: u64, class: Class) -> Result<ThreadId, String> {
+    proc::spawn(program, arg, class).map_err(|e| alloc::format!("spawn failed: {e:?}"))
+}
+
+/// Sleep until `id` has exited, for at most `max_ticks`.
+fn wait_exit(id: ThreadId, max_ticks: u64) -> Option<ExitReason> {
+    let deadline = proc::ticks() + max_ticks;
+    while proc::ticks() < deadline {
+        if let Some(Some((reason, _))) = proc::with_process(id, |p| p.exit) {
+            return Some(reason);
+        }
+        proc::sleep_ticks(5);
+    }
+    None
+}
+
+fn stop_and_collect(id: ThreadId) -> Option<proc::Process> {
+    let _ = proc::kill(id); // no-op error if it already exited
+    proc::collect(id)
+}
+
+fn two_processes_preempted_round_robin() -> TestResult {
+    let (a, b) = with_scheduler(|| {
+        let a = spawn(user::SPIN, 0, Class::Normal)?;
+        let b = spawn(user::SPIN, 0, Class::Normal)?;
+        proc::sleep_ticks(300);
+        Ok::<_, String>((stop_and_collect(a), stop_and_collect(b)))
+    })?;
+    let (a, b) = (
+        a.ok_or("process a vanished")?,
+        b.ok_or("process b vanished")?,
+    );
+    print!(
+        "(a: {} reports/{} slices, b: {} reports/{} slices) ",
+        a.progress, a.dispatches, b.progress, b.dispatches
+    );
+    ensure!(
+        matches!(a.exit, Some((ExitReason::Killed, _))),
+        "a ended unexpectedly: {:?}",
+        a.exit
+    );
+    ensure!(
+        matches!(b.exit, Some((ExitReason::Killed, _))),
+        "b ended unexpectedly: {:?}",
+        b.exit
+    );
+    ensure!(
+        a.progress >= 3 && b.progress >= 3,
+        "both must make progress"
+    );
+    // Neither program ever yields, so several slices each means preemption works.
+    ensure!(
+        a.dispatches >= 5 && b.dispatches >= 5,
+        "both must be time-sliced repeatedly"
+    );
+    Ok(())
+}
+
+const DATA: u64 = 0x60_0000;
+
+fn read_data(space: &AddressSpace, len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = alloc::vec![0; len];
+    space
+        .read_bytes(DATA, &mut buf)
+        .map_err(|e| alloc::format!("read: {e:?}"))?;
+    Ok(buf)
+}
+
+fn cow_snapshot_isolation_and_refcounts() -> TestResult {
+    let free_before = arch::mm::free_frame_count();
+    let refs_before = arch::mm::referenced_frames();
+    {
+        let parent = AddressSpace::new().map_err(|e| alloc::format!("{e:?}"))?;
+        parent
+            .map_zeroed(DATA, UserPerms::READ_WRITE)
+            .map_err(|e| alloc::format!("{e:?}"))?;
+        parent
+            .write_bytes(DATA, b"parent-v1")
+            .map_err(|e| alloc::format!("{e:?}"))?;
+        let shared = parent.translate(DATA).ok_or("DATA not mapped")?;
+
+        let snap = parent
+            .snapshot()
+            .map_err(|e| alloc::format!("snapshot: {e:?}"))?;
+        ensure!(
+            snap.translate(DATA) == Some(shared),
+            "snapshot does not share the frame"
+        );
+        ensure!(
+            arch::mm::refcount(shared) == Ok(2),
+            "refcount after snapshot: {:?}",
+            arch::mm::refcount(shared)
+        );
+
+        parent
+            .write_bytes(DATA, b"parent-v2")
+            .map_err(|e| alloc::format!("{e:?}"))?;
+        ensure!(
+            read_data(&snap, 9)? == b"parent-v1",
+            "snapshot saw the parent's write"
+        );
+        ensure!(
+            read_data(&parent, 9)? == b"parent-v2",
+            "parent lost its write"
+        );
+        ensure!(
+            parent.translate(DATA) != Some(shared),
+            "parent did not get a private copy"
+        );
+        ensure!(
+            arch::mm::refcount(shared) == Ok(1),
+            "old frame refcount: {:?}",
+            arch::mm::refcount(shared)
+        );
+    }
+    let refs_after = arch::mm::referenced_frames();
+    let free_after = arch::mm::free_frame_count();
+    ensure!(
+        refs_after == refs_before,
+        "referenced frames {refs_before} -> {refs_after}"
+    );
+    ensure!(
+        free_after == free_before,
+        "free frames {free_before} -> {free_after} (leak)"
+    );
+    Ok(())
+}
+
+fn user_write_breaks_cow() -> TestResult {
+    let refs_before = arch::mm::referenced_frames();
+    let result = (|| {
+        let parent = AddressSpace::new().map_err(|e| alloc::format!("{e:?}"))?;
+        parent
+            .map_zeroed(DATA, UserPerms::READ_WRITE)
+            .map_err(|e| alloc::format!("{e:?}"))?;
+        parent
+            .write_bytes(DATA, b"parent")
+            .map_err(|e| alloc::format!("{e:?}"))?;
+        let child = parent.snapshot().map_err(|e| alloc::format!("{e:?}"))?;
+        proc::load(&child, user::POKE).map_err(|e| alloc::format!("{e:?}"))?;
+        let id = with_scheduler(|| -> Result<_, String> {
+            let id = proc::spawn_in(child.clone(), DATA, Class::Normal)
+                .map_err(|e| alloc::format!("{e:?}"))?;
+            let reason = wait_exit(id, 1000);
+            ensure!(
+                matches!(reason, Some(ExitReason::Exited(0))),
+                "poke ended with {reason:?}"
+            );
+            Ok(id)
+        })?;
+        let _ = proc::collect(id);
+        ensure!(
+            read_data(&child, 6)? == b"Barent",
+            "child did not see its own write"
+        );
+        ensure!(
+            read_data(&parent, 6)? == b"parent",
+            "user write leaked into the parent"
+        );
+        Ok(())
+    })();
+    let refs_after = arch::mm::referenced_frames();
+    result?;
+    ensure!(
+        refs_after == refs_before,
+        "referenced frames {refs_before} -> {refs_after}"
+    );
+    Ok(())
+}
+
+fn speculative_never_runs_while_normal_runnable() -> TestResult {
+    let violations_before = proc::sched_stats().priority_violations;
+    let (normal, spec) = with_scheduler(|| -> Result<_, String> {
+        // Long enough (~100 ms) to span many quanta and wake-ups of this
+        // thread, so FIFO order alone could not make the test pass.
+        let normal = spawn(user::SPIN, 300, Class::Normal)?;
+        let spec = spawn(user::SPIN, 0, Class::Speculative)?;
+        let reason = wait_exit(normal, 3000);
+        ensure!(
+            matches!(reason, Some(ExitReason::Exited(0))),
+            "normal task ended with {reason:?}"
+        );
+        proc::sleep_ticks(100); // now the speculative task should get the CPU
+        Ok((stop_and_collect(normal), stop_and_collect(spec)))
+    })?;
+    let (normal, spec) = (
+        normal.ok_or("normal task vanished")?,
+        spec.ok_or("spec task vanished")?,
+    );
+    let normal_exit = normal
+        .exit
+        .map(|(_, t)| t)
+        .ok_or("normal exit tick missing")?;
+    let spec_first = spec
+        .first_dispatch_tick
+        .ok_or("speculative task never ran")?;
+    print!("(normal exited at tick {normal_exit}, speculative first ran at {spec_first}) ");
+    ensure!(
+        spec_first >= normal_exit,
+        "speculative ran at tick {spec_first} while normal was runnable"
+    );
+    ensure!(
+        spec.progress > 0,
+        "speculative task made no progress once idle"
+    );
+    let violations = proc::sched_stats().priority_violations - violations_before;
+    ensure!(violations == 0, "{violations} priority violations recorded");
+    Ok(())
+}
+
+fn speculative_pool_exhaustion_is_an_error() -> TestResult {
+    use arch::mm::speculative::{self, DEFAULT_CAP_FRAMES, DEFAULT_DOMAIN_FRAMES, SpecAllocError};
+    use jako_mm::{QuotaError, QuotaScope};
+    let (a, b, c) = (DomainId(1), DomainId(2), DomainId(3));
+    let mut held: Vec<(DomainId, u64)> = Vec::new();
+    held.try_reserve(DEFAULT_CAP_FRAMES as usize)
+        .map_err(|_| "no memory for the test")?;
+    // Baseline after the bookkeeping Vec took its own (heap) frames.
+    let free_before = arch::mm::free_frame_count();
+
+    let mut fill = |d: DomainId| loop {
+        match speculative::alloc(d) {
+            Ok(phys) => held.push((d, phys)),
+            Err(e) => break e,
+        }
+    };
+    let err_a = fill(a);
+    let err_b = fill(b);
+    let err_c = speculative::alloc(c);
+    let used = speculative::stats().used;
+    for (d, phys) in held.drain(..) {
+        speculative::free(d, phys).map_err(|e| alloc::format!("free: {e:?}"))?;
+    }
+
+    let domain_full = SpecAllocError::Quota(QuotaError::OutOfQuota(QuotaScope::Domain));
+    let pool_full = SpecAllocError::Quota(QuotaError::OutOfQuota(QuotaScope::Pool));
+    ensure!(err_a == domain_full, "domain a: {err_a:?}");
+    ensure!(err_b == domain_full, "domain b: {err_b:?}");
+    ensure!(err_c == Err(pool_full), "domain c: {err_c:?}");
+    ensure!(
+        used == DEFAULT_CAP_FRAMES,
+        "pool held {used} frames, cap {DEFAULT_CAP_FRAMES}"
+    );
+    ensure!(
+        speculative::used_by(a) == 0 && speculative::stats().used == 0,
+        "pool not drained"
+    );
+    ensure!(arch::mm::free_frame_count() == free_before, "frames leaked");
+    ensure!(
+        DEFAULT_DOMAIN_FRAMES * 2 == DEFAULT_CAP_FRAMES,
+        "test assumes two domains fill the pool"
+    );
+    Ok(())
 }

@@ -25,6 +25,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "jako-core"
+version = "0.0.0"
+dependencies = [
+ "jako-abi",
+]
+
+[[package]]
 name = "jako-hal"
 version = "0.0.0"
 
@@ -40,7 +47,10 @@ version = "0.0.0"
 name = "jako-kernel"
 version = "0.0.0"
 dependencies = [
+ "jako-abi",
  "jako-arch-x86_64",
+ "jako-core",
+ "jako-mm",
 ]
 
 [[package]]

@@ -394,6 +394,19 @@ fn ci(opts: &Opts) -> Result {
         "-D",
         "warnings",
     ]))?;
+    // The boot tests are only compiled with `test-boot`; lint that build too.
+    run_cmd(cargo().args([
+        "clippy",
+        "-p",
+        KERNEL_CRATE,
+        "--target",
+        KERNEL_TARGET,
+        "--features",
+        "test-boot",
+        "--",
+        "-D",
+        "warnings",
+    ]))?;
     run_cmd(cargo().args(["deny", "check", "licenses", "bans", "sources"]))?;
     test_host()?;
     test_boot(opts)

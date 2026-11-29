@@ -18,7 +18,13 @@ pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// spurious IRQ 7 / 15 can still arrive.
 pub(crate) const PIC_BASE: u8 = 0x30;
 
+/// Pseudo-vector used for system calls (they enter through `syscall`, not the IDT).
+pub(crate) const SYSCALL_VECTOR: u64 = 0x100;
+
 const PAGE_FAULT: u64 = 14;
+const PF_PRESENT: u64 = 1 << 0;
+const PF_WRITE: u64 = 1 << 1;
+const PF_USER: u64 = 1 << 2;
 const DOUBLE_FAULT: u64 = 8;
 const BREAKPOINT: u64 = 3;
 
@@ -83,6 +89,8 @@ global_asm!(
         .set jako_trap_i, jako_trap_i + 1
     .endr
 
+    .global jako_trap_common
+    .global jako_trap_return
     jako_trap_common:
         push r15
         push r14
@@ -102,6 +110,7 @@ global_asm!(
         mov rdi, rsp
         cld
         call {dispatch}
+    jako_trap_return:
         pop rax
         pop rbx
         pop rcx
@@ -223,6 +232,66 @@ pub struct ExceptionInfo {
     pub handler_rsp: u64,
 }
 
+/// A system call, as seen by the kernel's handler.
+#[derive(Debug)]
+pub struct SyscallFrame<'a> {
+    frame: &'a mut TrapFrame,
+}
+
+impl SyscallFrame<'_> {
+    /// System call number (`rax`).
+    pub fn number(&self) -> u64 {
+        self.frame.rax
+    }
+
+    /// Arguments in ABI order: `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`.
+    pub fn args(&self) -> [u64; 6] {
+        let f = &self.frame;
+        [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]
+    }
+
+    /// Set the value returned to user space (`rax`).
+    pub fn set_return(&mut self, value: u64) {
+        self.frame.rax = value;
+    }
+}
+
+/// An exception raised by user-mode code that the frame layer could not resolve.
+#[derive(Debug, Clone, Copy)]
+pub struct UserFault {
+    /// Exception vector.
+    pub vector: u64,
+    /// CPU error code (0 if none).
+    pub error_code: u64,
+    /// Faulting user instruction pointer.
+    pub rip: u64,
+    /// Faulting address for page faults (CR2), else 0.
+    pub addr: u64,
+}
+
+/// Kernel callbacks invoked from interrupt context, with interrupts disabled.
+#[derive(Debug, Clone, Copy)]
+pub struct Hooks {
+    /// After every timer tick (and its EOI). May switch threads.
+    pub timer_tick: fn(),
+    /// For every system call. May switch threads, or exit the current one.
+    pub syscall: fn(&mut SyscallFrame<'_>),
+    /// For unresolvable user faults. Must not return to the faulting code.
+    pub user_fault: fn(&UserFault) -> !,
+}
+
+static HOOKS: IrqSpinLock<Option<Hooks>> = IrqSpinLock::new(None);
+
+/// Install the kernel's hooks. Call before enabling interrupts or starting
+/// user threads.
+pub fn set_hooks(hooks: Hooks) {
+    *HOOKS.lock() = Some(hooks);
+}
+
+fn hooks() -> Option<Hooks> {
+    HOOKS.try_lock_for(1000).and_then(|g| *g)
+}
+
 /// Hook called on a double fault instead of panicking (used by boot tests).
 static DOUBLE_FAULT_HOOK: IrqSpinLock<Option<fn(&ExceptionInfo) -> !>> = IrqSpinLock::new(None);
 
@@ -275,6 +344,17 @@ const EXCEPTION_NAMES: [&str; 32] = [
 ];
 
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    if frame.vector == SYSCALL_VECTOR {
+        match hooks() {
+            Some(h) => (h.syscall)(&mut SyscallFrame { frame }),
+            None => frame.rax = (-1i64) as u64,
+        }
+        return;
+    }
+    if frame.vector < 32 && frame.cs & 3 == 3 {
+        user_exception(frame);
+        return;
+    }
     match frame.vector {
         BREAKPOINT => {
             // `int3` is a trap: RIP already points past it, so just resume.
@@ -318,6 +398,9 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         v if v == u64::from(TIMER_VECTOR) => {
             crate::timer::on_tick();
             crate::apic::end_of_interrupt();
+            if let Some(h) = hooks() {
+                (h.timer_tick)();
+            }
         }
         v if v == u64::from(SPURIOUS_VECTOR) => {} // no EOI for spurious
         v if v == u64::from(PIC_BASE + 7) || v == u64::from(PIC_BASE + 15) => {} // masked PIC spurious
@@ -325,6 +408,29 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
             // Unexpected device interrupt: acknowledge so the APIC stays usable.
             crate::apic::end_of_interrupt();
         }
+    }
+}
+
+/// An exception in user mode: resolve COW faults, hand everything else to the kernel.
+fn user_exception(frame: &mut TrapFrame) {
+    let mut addr = 0;
+    if frame.vector == PAGE_FAULT {
+        addr = crate::cpu::read_cr2();
+        let cow_candidate =
+            frame.error_code & (PF_PRESENT | PF_WRITE | PF_USER) == PF_PRESENT | PF_WRITE | PF_USER;
+        if cow_candidate && crate::mm::space::handle_cow_fault(addr) {
+            return;
+        }
+    }
+    let fault = UserFault {
+        vector: frame.vector,
+        error_code: frame.error_code,
+        rip: frame.rip,
+        addr,
+    };
+    match hooks() {
+        Some(h) => (h.user_fault)(&fault),
+        None => panic!("unhandled user fault: {fault:?}"),
     }
 }
 

@@ -27,7 +27,9 @@ const EXEMPT_FILES: &[&str] = &[
     "Cargo.lock",
 ];
 
-const CHECKED_EXTENSIONS: &[&str] = &["rs", "toml", "md", "ld", "sh", "py", "yml", "yaml", "conf"];
+const CHECKED_EXTENSIONS: &[&str] = &[
+    "rs", "s", "toml", "md", "ld", "sh", "py", "yml", "yaml", "conf",
+];
 
 pub fn check(root: &Path) -> Result<(), String> {
     let mut files = Vec::new();

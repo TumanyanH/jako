@@ -2,3 +2,5 @@
 /target
 /build
 *.iso
+# graphify knowledge-graph output (local, regenerated; not source)
+graphify-out/

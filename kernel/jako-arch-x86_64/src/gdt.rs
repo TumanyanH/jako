@@ -13,6 +13,10 @@ use core::mem::size_of;
 pub const KERNEL_CS: u16 = 0x08;
 /// Kernel data segment selector.
 pub const KERNEL_DS: u16 = 0x10;
+/// User data segment selector (RPL 3).
+pub const USER_DS: u16 = 0x18 | 3;
+/// User code segment selector (RPL 3).
+pub const USER_CS: u16 = 0x20 | 3;
 const TSS_SELECTOR: u16 = 0x28;
 
 /// IST slot used by the double-fault handler (1-based, as in the IDT).
@@ -119,4 +123,20 @@ pub(crate) fn init() {
             tmp = out(reg) _,
         );
     }
+}
+
+/// Set the stack the CPU switches to when an interrupt arrives in user mode
+/// (TSS.RSP0).
+pub(crate) fn set_kernel_stack(top: u64) {
+    let rsp0 = TSS
+        .as_ptr()
+        .cast::<u8>()
+        .wrapping_add(core::mem::offset_of!(Tss, rsp))
+        .cast::<u64>();
+    // SAFETY: `rsp0` points at TSS.RSP0 inside the static TSS. Single CPU,
+    // called with interrupts disabled (from `task::switch_to`). The CPU reads
+    // RSP0 only when entering ring 0 from ring 3, which can't happen while we
+    // run in ring 0 with IF=0. The write is unaligned-safe and creates no
+    // reference into the packed struct.
+    unsafe { rsp0.write_unaligned(top) };
 }

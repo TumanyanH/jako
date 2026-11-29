@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-core"
+description = "Portable kernel core policy: scheduler classes and run queues, capability handle tables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+jako-abi = { path = "../jako-abi" }
+
+[lints]
+workspace = true
