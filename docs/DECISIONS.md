@@ -132,6 +132,96 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - **The committed corpus** consists of **scripted sessions of real programs** on a synthetic, seeded workspace with its own `$HOME`, recorded by `corpus/record.py`. It is not organic user activity, so the absolute accuracy numbers are optimistic for real use. That limit is stated in `docs/results/M4.md`.
   - **Unsafe code:** the eBPF kernel-side crate (`tools/jako-trace-harness/ebpf`) is the harness's only `unsafe` code. It runs under the kernel's BPF verifier and is nightly-only (ADR-0007). It is excluded from the workspace and built by `cargo xtask trace-ebpf`.
 
+### ADR-0019 — Analyzer design and intent-manifest format (closes OPEN-03)
+- **Status:** Decided (2026-11-29, during M5).
+- **Where it runs (closes OPEN-03):** `jako-analyzer` is a safe `no_std` library that builds for the host and for wasm32. On Jako it runs in **ring 3** as the WASI service `services/analyze` (`/bin/analyze.wasm`; `services/` holds GPL-2.0-only system services, unlike the permissive `apps/`), so untrusted modules are never parsed in ring 0. The kernel only decodes and validates the manifest it emits.
+- **Pipeline** (`wasmparser` 0.228 with `validate`):
+  1. SHA-256 of the module (`sha2`, `MIT OR Apache-2.0`), which keys the manifest;
+  2. parse and validate the module and collect module facts;
+  3. prescan every function: what each loop writes, and which tracked globals (the shadow-stack pointer) each function may change, transitively;
+  4. interpret each function abstractly: find the syscall sites and backward-slice their arguments;
+  5. resolve each site across direct call edges, to at most `max_depth` (8) levels and `max_contexts` (16) contexts.
+- **Site discovery is syntactic.** Every `call` to an import, and every indirect call that could reach one, is a site, including in dead code. The interpretation can only add argument information. When it can't follow the code (exceptions, stack switching, an unknown arity, a stack-height mismatch), it stops tracking values but keeps validating and discovering sites. This is what makes criterion (a), zero missed sites, hold by construction.
+- **Classification is conservative.**
+  - Each WASI preview 1 import has a base class, an optional `(ptr, len)` path argument, and an optional refinement (`path_open` becomes `ReadOnly` when its flags and rights prove a read-only open).
+  - An unknown import, or one from another module, is `EffectfulSkip`.
+  - A site's class is the most conservative over its contexts. It is refined only from arguments that are constant on every context, so a limit can make a class more expensive, never cheaper.
+- **Slices** are postfix expressions of at most 64 tokens. Their inputs are constants, the entry values of the root function's parameters and globals, and linear-memory loads. They evaluate against an `Env`: the module's initial state, or a snapshot taken at root entry. A slice is marked exact only when it is proven.
+- **Time budget:** the work is split into units, and the clock is checked every `check_every` (256) units. `Analyzer::run` returns `Paused` when the budget runs out, and the next call resumes. The final manifest does not depend on where the pauses fell. A manifest taken before completion is partial and conservative, and its `complete` flag is clear. The service's default budget is 2000 ms per run.
+- **Manifest format `JKMF` v1** (`jako-analyzer::manifest`):
+  - a 16-byte header: magic, version, flags (bit 0: complete), payload length, CRC-32 (`jako-intent-graph::crc32_parts`) over the first 12 header bytes and the payload;
+  - the payload: the module's SHA-256 and length, function counts, imports, then sites with their contexts and path slices.
+- **Decoding rules** (the kernel trusts a manifest only this far):
+  - Every count is checked against the bytes left before anything is allocated.
+  - Slices must be well-formed, sites sorted, targets valid, and nothing may trail the payload.
+  - Each import's class must equal the analyzer's own WASI table, so the table is the authority, not the manifest.
+  - Each site's class must be at least its targets' floor, so a tampered manifest cannot mark `fd_write` pure.
+  - `decode_for` rejects a manifest whose hash or length doesn't match the module. Changing any byte of the module invalidates its manifest (criterion (e)).
+- **Accepted precision:** 77.27% of the labelled true paths in the WAT fixtures are recovered as exact slices (`docs/results/M5-baseline.toml`, `path_recall_bp = 7727`). The gate is a ratchet: the value may rise but never fall. Criterion (c) requires every exact slice to be correct, not every path to be recovered. Paths the analyzer misses fall back to runtime learning and level A (ARCHITECTURE §12, risk 2).
+- **Alternatives:**
+  - in-kernel analysis: simpler, but it puts a WASM parser in the TCB;
+  - a full SSA/CFG IR with a dataflow framework: more precise across joins and loops, but larger, and harder to make resumable within a fixed budget;
+  - `postcard`/serde for the manifest: rejected for the same reasons as in ADR-0016.
+
+### ADR-0020 — Linux binary compatibility is a goal, after M7
+- **Status:** Decided (2026-11-29). This supersedes the "POSIX compatibility" non-goal in ARCHITECTURE §1 and resolves ARCHITECTURE §12 item 11.
+- **Decision:** Jako will run unmodified native Linux x86_64 applications. The scope is open-ended: whatever native apps need in order to run (ELF loading, the process model, threads, signals, filesystems, ttys, networking, and so on), the way Asterinas (Peng et al., ATC'25) does it. The work starts **after M7** as milestone M9 (ROADMAP), in tiers, each closed by named apps running unmodified.
+- **App model:** WASM/WASI stays the **primary** model. Linux is a compatibility personality next to it.
+  - WASM apps get install-time analysis (ADR-0019) and every speculation level.
+  - Linux apps get runtime learning and levels A and B. They get no static analysis, so there are no proven slices.
+  - Linux apps use the same capability, trust-domain and speculation rules. The commit protocol works on syscalls, so it doesn't care which ABI an app uses.
+- **Implementation rules:**
+  - The Linux syscall layer is safe Rust inside the framekernel (ADR-0002), in its own crate, with no `unsafe` outside `jako-arch-*`.
+  - Every Linux syscall gets an effect class in a table, playing the role `jako-analyzer::wasi` plays for WASI imports. A syscall missing from the table is `EffectfulSkip`.
+  - It is a clean-room implementation of the documented ABI: no Linux kernel source is copied. GPL-2.0-only (ADR-0001) would allow it, but it isn't needed.
+  - Unsupported syscalls return `-ENOSYS` and are logged, never silently faked.
+- **Prerequisites this decision pulls forward:**
+  - SMP (OPEN-14), for threads;
+  - a writable filesystem (OPEN-15), because almost every real app writes files;
+  - file-backed `mmap`;
+  - the buddy allocator with per-frame metadata (OPEN-11).
+- **Alternatives:**
+  - keep it a non-goal and stay WASM-only: native apps would never run;
+  - do it before M6: the core speculation work would slip by a large amount before the idea is proven;
+  - run a Linux VM or a user-space emulator: native apps would sit outside Jako's scheduler, versioning and speculation, which defeats the point.
+
+### ADR-0021 — Own frame layer, not Asterinas OSTD (closes OPEN-02)
+- **Status:** Decided (2026-11-29, after M5). This confirms what M0–M5 were built on.
+- **Decision:** `jako-arch-x86_64` is our own small frame layer. Its API design borrows from OSTD (ADR-0008, ADR-0011), but no OSTD code is reused. We keep:
+  - stable Rust (ADR-0004);
+  - a plain `cargo` + `xtask` build, with no OSDK;
+  - control over the lowest layers, which COW snapshots, speculative frame pools, version counters and the M8 whole-system checkpoints all need.
+- **Effect on ADR-0020:** Linux compatibility will be written against our own frame layer. Asterinas is a reference for behavior and test coverage, not a code base we depend on.
+- **Alternative:** build on OSTD (MPL-2.0). It would save boot, paging and SMP work, and its Linux syscall layer would come close to free. The cost is a nightly toolchain, the OSDK, and an API we don't control.
+
+### ADR-0022 — Hosted CI: GitHub Actions running `cargo xtask ci` (closes OPEN-13)
+- **Status:** Decided (2026-11-29).
+- **Decision:** `.github/workflows/ci.yml` runs on `ubuntu-24.04` for pushes to `master` and for pull requests, and runs the exact local gate, `cargo xtask ci`.
+  - **Limine:** the 12.9.4 `limine-binary.tar.xz` release asset, checked against a pinned SHA-256. Its host tool is built with `make`, and `JAKO_LIMINE_DIR`/`JAKO_LIMINE` are set. This is the "pinned download" case foreseen in ADR-0006, but it lives in the workflow, not in xtask, so local builds keep using the system Limine.
+  - **OVMF:** Ubuntu's `ovmf` package, symlinked to the file names xtask expects (`JAKO_OVMF_DIR`).
+  - **Rust:** the toolchain comes from `rust-toolchain.toml`, which now also lists `wasm32-wasip1`, so a clean machine can build the WASM apps.
+  - **cargo-deny:** pinned to 0.22.2.
+- **Not in CI:** `cargo xtask trace-ebpf` (nightly, `bpf-linker`, ADR-0007) and the manual root eBPF recording.
+
+### ADR-0023 — SMP and a buddy frame allocator before M6 (closes OPEN-14 and OPEN-11)
+- **Status:** Decided (2026-11-29, after M5).
+- **Context:** M6 speculation needs core scheduling for trust domains (ARCHITECTURE §8), and M7 runs on 4 vCPUs. Linux threads (ADR-0020) need parallel CPUs. Retrofitting SMP after M6 would mean reworking the speculation engine's locking. The trigger for OPEN-11 (M2's COW refcounts) has already been met.
+- **Decision:** a milestone **M5b** goes between M5 and M6 (ROADMAP). It brings:
+  - **SMP:**
+    - AP bring-up through Limine's MP request;
+    - per-CPU data through GS and `swapgs`, including the per-CPU syscall scratch slots;
+    - per-address-space page-table locks;
+    - TLB shootdowns by IPI;
+    - per-CPU run queues in `jako-core`, with work stealing;
+    - a domain-aware core-scheduling hook that M6 will use.
+  - **A buddy allocator** in `jako-mm`, replacing `BitmapFrameAllocator`:
+    - safe, portable code, tested on the host against a model, like ADR-0009;
+    - per-frame metadata (refcount, owner pool), folding in `FrameRefcounts`;
+    - small per-CPU frame caches on top.
+- **Alternatives:**
+  - SMP after M7: M6 is single-CPU and would be retrofitted later, and M7's 4-vCPU numbers would really be 1-CPU numbers;
+  - keep the bitmap allocator until it is profiled: contiguous allocations and per-frame metadata are needed anyway (for huge pages, DMA, and the speculative pools).
+
 ---
 
 ## Open (each has a recommendation)
@@ -143,12 +233,12 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - Writing our own interpreter: too much work.
   - `wasm3`: C, so unsafe FFI.
 
-### OPEN-02 — Own frame layer vs. reusing Asterinas OSTD
-- **Recommendation:** write our **own small frame layer**, inspired by OSTD's API design. COW snapshots, speculative frame pools and version counters need control at the lowest level, and the build should stay plain `cargo` with stable Rust.
+### OPEN-02 — Own frame layer vs. reusing Asterinas OSTD → decided in ADR-0021
+- **Original recommendation:** write our **own small frame layer**, inspired by OSTD's API design. COW snapshots, speculative frame pools and version counters need control at the lowest level, and the build should stay plain `cargo` with stable Rust.
 - **Alternative:** build on OSTD (MPL-2.0, which is GPL-compatible). That saves months of boot, paging and interrupt work, but brings in a nightly toolchain, the OSDK build tool, and an API we don't control.
 
-### OPEN-03 — Where the analyzer runs
-- **Recommendation:** a privileged **user-space WASM service**. `jako-analyzer` compiled to wasm32, and the kernel only consumes a structurally validated manifest. The reason is that parsing untrusted modules should not happen in ring 0.
+### OPEN-03 — Where the analyzer runs → decided in ADR-0019
+- **Original recommendation:** a privileged **user-space WASM service**. `jako-analyzer` compiled to wasm32, and the kernel only consumes a structurally validated manifest. The reason is that parsing untrusted modules should not happen in ring 0.
 - **Alternative:** in the kernel, which is simpler early on but puts the parser in the TCB.
 
 ### OPEN-04 — Where the learner runs
@@ -171,14 +261,14 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 ### OPEN-10 — Trust-domain granularity
 - **Recommendation:** `(user, app id)` now, with a reserved `label` field for later per-window or per-document domains once there is a UI.
 
-### OPEN-11 — Physical frame allocator
+### OPEN-11 — Physical frame allocator → decided in ADR-0023
 - **Current state (M1):** a next-fit bitmap allocator (`jako-mm::BitmapFrameAllocator`), which is simple and verified against a model.
 - **Recommendation:** move to a buddy allocator with per-frame metadata (refcount, owner pool) when M2 adds COW refcounts, or once contiguous allocations show up in profiles.
 
 ### OPEN-12 — Default confidence threshold and adaptation
 - **Recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.
 
-### OPEN-14 — SMP
+### OPEN-14 — SMP → decided in ADR-0023
 - **Current state (M2):** a single CPU is assumed. Supporting more CPUs needs:
   - per-CPU data, via GS and `swapgs`;
   - per-space page-table locks;
@@ -191,7 +281,7 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Recommendation:** a copy-on-write filesystem whose inode version counters double as snapshot generations (in the spirit of ZFS/btrfs snapshots), so undo and speculation validation share one mechanism.
 - **Alternative:** a write-ahead journal with undo records. That is simpler, but undo depth is then bounded by the journal size.
 
-### OPEN-13 — CI hosting
+### OPEN-13 — CI hosting → decided in ADR-0022
 - **Repository:** https://github.com/TumanyanH/jako (since 2026-11-29).
 - **Open:** hosted CI. `cargo xtask ci` needs QEMU, OVMF, Limine 12.x, xorriso and cargo-deny on the runner.
 - **Recommendation:** a GitHub Actions workflow on Ubuntu that installs those packages and runs `cargo xtask ci`.

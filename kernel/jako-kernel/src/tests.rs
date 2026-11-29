@@ -80,6 +80,10 @@ const TESTS: &[Test] = &[
         "m3_fuel_exhaustion_terminates_cleanly",
         fuel_exhaustion_terminates_cleanly,
     ),
+    (
+        "m5_analyzer_service_verifies_a_manifest",
+        analyzer_service_verifies_a_manifest,
+    ),
 ];
 
 /// Run all tests, then the stack-overflow test, which ends the boot.
@@ -663,6 +667,27 @@ fn invalid_path_returns_noent() -> TestResult {
     );
     ensure!(
         out == "cat: /no/such/file: errno 44\n",
+        "output was {out:?}"
+    );
+    Ok(())
+}
+
+/// M5: the analyzer runs as a ring-3 WASI service (OPEN-03), analyzes a
+/// module from the initramfs, and checks its own manifest against the
+/// module bytes.
+fn analyzer_service_verifies_a_manifest() -> TestResult {
+    let r = run_wasm("/bin/analyze.wasm /bin/hello.wasm")?;
+    let out = String::from_utf8_lossy(&r.output);
+    print!("({} ms) ", r.ticks);
+    ensure!(
+        r.exit == ExitReason::Exited(0),
+        "analyze ended with {:?}: {out:?}",
+        r.exit
+    );
+    ensure!(
+        out.starts_with("analyze: /bin/hello.wasm: ")
+            && out.contains(" sites (")
+            && out.contains("manifest verified"),
         "output was {out:?}"
     );
     Ok(())

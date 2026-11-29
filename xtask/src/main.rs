@@ -18,7 +18,7 @@ const USER_TARGET: &str = "x86_64-unknown-none";
 const USER_RUSTFLAGS: &str = "-C relocation-model=static -C force-frame-pointers=yes";
 const WASM_TARGET: &str = "wasm32-wasip1";
 /// WASM apps built into the initramfs (`/bin/<name>.wasm`).
-const WASM_APPS: &[&str] = &["hello", "cat", "spin"];
+const WASM_APPS: &[&str] = &["hello", "cat", "spin", "analyze"];
 const KERNEL_CRATE: &str = "jako-kernel";
 /// Limine major version this tree is tested with (OPEN-06).
 const LIMINE_MAJOR: &str = "12";

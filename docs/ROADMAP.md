@@ -9,7 +9,7 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - `cargo xtask iso` builds a hybrid BIOS+UEFI ISO with `xorriso` from the **system Limine 12.x**, after checking its version (ADR-0006);
   - `cargo xtask run [--uefi]` boots it in QEMU with serial on stdio (Ctrl-A X quits).
 - `jako-arch-x86_64` owns `_start`, through the `entry_point!` macro. It brings up the COM1 serial port, checks the Limine base revision, and calls the safe `kernel_main(BootInfo)`.
-- Added in this milestone: `cargo xtask spdx-check` (also enforces which license each path uses), a `cargo-deny` license policy (`deny.toml`), and the `cargo xtask ci` gate. Hosted CI waits on OPEN-13.
+- Added in this milestone: `cargo xtask spdx-check` (also enforces which license each path uses), a `cargo-deny` license policy (`deny.toml`), and the `cargo xtask ci` gate. Hosted CI: `.github/workflows/ci.yml` (ADR-0022).
 - **Done when:** `cargo xtask test-boot` boots headless under **both BIOS and UEFI (OVMF)**, and in each case:
   - the serial log contains the line `Jako`;
   - the kernel writes the success code to isa-debug-exit, so QEMU exits with status 33;
@@ -61,7 +61,7 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
 - **Not done yet:**
   - syscalls don't check handles yet (M3);
   - TSC-deadline timer mode, moved to M6, where preemption latency is measured;
-  - single CPU only (see DECISIONS OPEN-14).
+  - single CPU only (SMP comes in M5b, ADR-0023).
 - **Done when:** in-kernel tests pass. They cover:
   - (a) two ring-3 processes are preempted round-robin, and both make progress;
   - (b) COW: the parent writes after `snapshot()`, the snapshot still reads the old bytes, and once both are dropped every frame refcount is back at baseline;
@@ -130,21 +130,49 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - in-kernel trace rings (the learner is still a host library);
   - persisting the extension-class counters (import starts them empty).
 
-## M5 — Install-time analyzer with slice extraction
-- `jako-analyzer`:
+## M5 — Install-time analyzer with slice extraction ✅ (2026-11-29)
+- `jako-analyzer` (ADR-0019):
   - `wasmparser`-based CFG and call graph;
   - syscall-site discovery;
   - effect classification (`Pure`/`ReadOnly`/`Volatile`/`Effectful`, conservative default);
   - backward slicing of arguments, including path strings in linear memory where they can be proven;
   - manifest emission keyed by module hash;
   - a time budget with resumable refinement.
-- It runs as a user-space WASM service on Jako and as a library on the host.
+- It runs as a user-space WASM service on Jako (`services/analyze`, `/bin/analyze.wasm`) and as a library on the host.
+- **Corpus** (`crates/jako-analyzer/fixtures`):
+  - 6 hand-labelled WAT modules (direct, indirect, control flow, opaque, shadow stack, wrappers);
+  - the 3 compiled Rust apps (hello, cat, spin), whose site counts were checked independently with `wasm-tools print`.
+- **Done when** (all checked by `crates/jako-analyzer/tests/corpus.rs`):
+  - ✅ (a) on a corpus of test modules, every syscall site is found, with zero misses against hand-labelled ground truth;
+  - ✅ (b) no site is classified *less* conservatively than its ground-truth label;
+  - ✅ (c) slices extracted for the fixtures' path arguments produce the same bytes as the real execution.
+    - Every exact slice matches.
+    - Recall is 17 of 22 labelled paths (77.27%). That is the baseline in `docs/results/M5-baseline.toml`, and it may only go up.
+  - ✅ (d) analysis stops within budget +10% and resumes to the same final manifest.
+    - Pause quanta from 1 to 9973 units all give the same manifest.
+    - With the real clock, the worst run was 1.044× its budget.
+  - ✅ (e) changing one byte of the module invalidates its manifest. Every single-byte mutation of every fixture and app is rejected.
+  - ✅ In-kernel: `m5_analyzer_service_verifies_a_manifest` analyzes `/bin/hello.wasm` in ring 3 and verifies the manifest, on BIOS and UEFI. That gives 4 sites (2 read-only, 2 effectful) in about 0.8 s on wasmi.
+- **Not done (later milestones):**
+  - Paths not yet recovered: `control.wat:37`, `opaque.wat:31`, `stack.wat:48`, `stack.wat:55` and `wrappers.wat:47`.
+  - The kernel does not yet consume manifests to admit speculation (M6).
+  - Manifests are not persisted per installed module.
+
+## M5b — SMP and buddy frame allocator (ADR-0023)
+- **SMP:**
+  - AP bring-up through Limine's MP request;
+  - per-CPU data (GS, `swapgs`, per-CPU syscall scratch slots);
+  - per-address-space page-table locks;
+  - TLB shootdowns by IPI;
+  - per-CPU run queues in `jako-core` with work stealing;
+  - a domain-aware core-scheduling hook for M6.
+- **`jako-mm`:** a buddy allocator with per-frame metadata (refcount, owner pool) replaces `BitmapFrameAllocator` and folds in `FrameRefcounts`. Per-CPU frame caches sit on top.
 - **Done when:**
-  - (a) on a corpus of test modules, every syscall site is found, with zero misses against hand-labelled ground truth;
-  - (b) no site is classified *less* conservatively than its ground-truth label;
-  - (c) slices extracted for the fixtures' path arguments produce the same bytes as the real execution;
-  - (d) analysis stops within budget +10% and resumes to the same final manifest;
-  - (e) changing one byte of the module invalidates its manifest.
+  - (a) host tests: the buddy allocator agrees with a model over randomized allocate/free/split/merge sequences, including refcounts, and it never leaks or double-frees;
+  - (b) `jako-core` randomized tests: no thread is lost or run on two CPUs at once, and the scheduler-class priority invariants still hold across CPUs;
+  - (c) in-kernel, with `-smp 4`: all APs come up, and a stress test of COW faults, `munmap` and thread migration across CPUs finds no stale TLB entry (a write through an unmapped page always faults);
+  - (d) all M2–M5 boot tests pass with `-smp 1` and `-smp 4`, and frame accounting returns to baseline;
+  - (e) the core-scheduling hook never runs two trust domains on sibling CPUs at once in a randomized test.
 
 ## M6 — Speculation engine with validation and rollback
 - `jako-speculation`: admission (confidence, budgets, domain), branch lifecycle, read-sets, validation, commit, abort. Levels A (prefetch into a per-domain tier) and B (result memoization).
@@ -220,6 +248,36 @@ Prior art: EROS (Shapiro et al., SOSP'99) and Aurora (Tsalapatis et al., SOSP'21
 - **M8c: the hotkey and the screen.** Needs the future compositor and shell.
   - **Done when:** after pressing the hotkey, a pixel comparison of the restored screen against the screen captured at step *k* is identical (excluding clock widgets).
 
+## M9 — Linux binary compatibility (ADR-0020)
+**Goal:** unmodified native Linux x86_64 applications run on Jako, under the same capability, trust-domain and speculation rules as WASM apps. The scope is whatever native apps need. It starts after M7 and may run alongside M8.
+
+**Prerequisites:**
+- SMP and the buddy allocator from M5b (ADR-0023);
+- a writable filesystem (OPEN-15, shared with M8b);
+
+**Always required:**
+- Every Linux syscall has an effect class (unknown syscalls are `EffectfulSkip`).
+- Unsupported calls return `-ENOSYS` and are logged.
+- Linux apps feed the learner and use levels A and B.
+
+**Stages** (each is done when its named apps run unmodified and their output matches a Linux reference run byte for byte):
+- **M9a: static binaries.**
+  - Work: the ELF loader, the initial stack (argv, envp, auxv), `brk`/`mmap`, the basic file and process syscalls, `arch_prctl` for TLS.
+  - Done when: a static musl busybox runs its core applets.
+- **M9b: process model and dynamic linking.**
+  - Work: `fork`/`clone`/`execve`/`wait4` on top of the M2 COW, file-backed `mmap`, `ld.so` with glibc, pipes, `/proc`, `/dev`, `/tmp`.
+  - Done when: bash runs scripts, and make builds a C project with gcc. git works on a local repository.
+- **M9c: threads and signals.**
+  - Work: `futex`, signal delivery and masks, `clone` threads across SMP, timers.
+  - Done when: a multithreaded test suite (for example parts of the Linux Test Project) passes.
+- **M9d: terminals.**
+  - Work: ttys, ptys, job control, `ioctl`, `poll`/`epoll`.
+  - Done when: nvim and htop are usable interactively.
+- **M9e: networking.**
+  - Work: sockets, a TCP/IP stack, virtio-net.
+  - Done when: curl fetches over HTTPS and a simple server accepts connections.
+- **Measured:** the M4 corpus apps (nvim, sh, make, git) run on Jako, and their speculation hit rate is reported next to the host-trace numbers in `docs/results/M4.md`.
+
 ## Beyond M8 (unscheduled)
 - Level C branch adoption.
 - A persistent filesystem.
@@ -227,5 +285,4 @@ Prior art: EROS (Shapiro et al., SOSP'99) and Aurora (Tsalapatis et al., SOSP'21
 - A JIT engine.
 - ACPI power and thermal support.
 - A batched submission ring (an idea borrowed from io_uring).
-- An ELF runtime-learning path for native binaries.
 - UI foundations: an input stack and a compositor protocol.

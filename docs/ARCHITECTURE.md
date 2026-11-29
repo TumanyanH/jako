@@ -9,7 +9,7 @@ Status: **draft v0.1 (planning)**. Every number in this document is a starting t
 
 **Non-goals for the first release.**
 - A user interface or desktop.
-- POSIX compatibility. Native apps are WASM with a WASI-style interface. Native binaries get runtime learning only, with no static analysis.
+- Linux binary compatibility *in the first release*. Apps are WASM with a WASI-style interface. Running unmodified native Linux apps **is** a goal, scheduled after M7 (ADR-0020). Those apps get runtime learning and levels A and B, but no static analysis.
 - Neural predictors in the kernel.
 - Speculating effectful operations. That will never be a goal.
 
@@ -297,7 +297,7 @@ stateDiagram-v2
   - Coming in M1: memory map, HHDM offset, RSDP and framebuffer, plus GDT, TSS and IDT setup.
 
 ### Memory
-- Physical frame allocator: a bitmap allocator in `jako-mm` as of M1. A buddy allocator with per-frame refcounts follows (OPEN-11).
+- Physical frame allocator: a bitmap allocator in `jako-mm` as of M1. It is replaced in M5b by a buddy allocator with per-frame metadata (ADR-0023).
 - Real x86_64 4-level page tables (5-level later).
 - **COW:** shared pages are mapped read-only with a software-available PTE bit marking them COW. On a write fault the kernel copies the page if refcount > 1, otherwise flips it to writable.
   - `fork` and `snapshot` share all user pages COW.
@@ -366,7 +366,7 @@ Status labels below: **Risk** means it may not work. **Open** means we haven't d
    - **Apache-2.0-only** crates are *not* compatible with GPL-2.0-only. MIT, BSD, ISC, Zlib, and dual `MIT OR Apache-2.0` crates are fine. MPL-2.0 is compatible unless the file is marked "Incompatible With Secondary Licenses".
    - A `cargo-deny` license policy lands in M0.
 10. **Open – ABI style.** io_uring (Axboe, 2019) shows that a shared-ring, batched ABI greatly cuts syscall overhead, and also that it is a large attack surface. Jako starts with a plain synchronous syscall ABI and may add a batched submission ring later.
-11. **Open – native binaries.** These get runtime learning only. The ELF loader is not planned before M7.
+11. **Decided – native binaries (ADR-0020).** Unmodified Linux x86_64 apps through a Linux ABI personality, starting after M7 (ROADMAP M9). They get runtime learning and levels A and B only. **Risk:** the scope is large. Asterinas needed years to cover about 200 syscalls.
 12. **Open – the ring-0 WASM option** (see §2).
 13. **Open – multi-user trust domains**, i.e. how the label component is assigned (per app vs. per window or document). This matters once a UI exists.
 

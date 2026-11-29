@@ -22,6 +22,7 @@ members = [
     "apps/hello",
     "apps/cat",
     "apps/spin",
+    "services/analyze",
     "xtask",
 ]
 # Built with nightly for bpfel-unknown-none by `cargo xtask trace-ebpf` (ADR-0007).

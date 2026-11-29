@@ -38,7 +38,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use codec::{DecodeError, EncodeError, HEADER_LEN, MAGIC, VERSION};
-pub use crc32::crc32;
+/// CRC-32 (IEEE), shared with other on-disk formats (the analyzer manifest).
+pub use crc32::{crc32, crc32_parts};
 
 /// Kinds of operation the learner observes. The numeric values are part
 /// of the persistence format and of the trace fixture format.

@@ -27,8 +27,13 @@ const fn make_table() -> [u32; 256] {
 
 /// CRC-32 of `bytes`. `crc32(b"123456789") == 0xCBF4_3926`.
 pub fn crc32(bytes: &[u8]) -> u32 {
+    crc32_parts(&[bytes])
+}
+
+/// CRC-32 of the concatenation of `parts`.
+pub fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut c = !0u32;
-    for b in bytes {
+    for b in parts.iter().flat_map(|p| p.iter()) {
         let idx = ((c ^ u32::from(*b)) & 0xff) as usize;
         // `idx` is masked to 0..=255 and TABLE has 256 entries.
         let t = TABLE.get(idx).copied().unwrap_or(0);
