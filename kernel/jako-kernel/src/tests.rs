@@ -169,6 +169,19 @@ fn frame_alloc_aligned_roundtrip() -> TestResult {
         arch::mm::free_frame_count() == free_before,
         "free count not restored"
     );
+    // A non-power-of-two run returns its unused tail, and a partial free works.
+    let phys = arch::mm::alloc_frames(3, 1).ok_or("out of frames")?;
+    ensure!(
+        arch::mm::free_frame_count() == free_before - 3,
+        "3-frame allocation took more than 3 frames"
+    );
+    arch::mm::free_frames(phys + 4096, 2).map_err(|e| alloc::format!("free tail: {e:?}"))?;
+    arch::mm::free_frames(phys, 1).map_err(|e| alloc::format!("free head: {e:?}"))?;
+    ensure!(
+        arch::mm::free_frame_count() == free_before,
+        "free count not restored after partial frees"
+    );
+    arch::mm::check_frames().map_err(|e| alloc::format!("allocator invariant: {e}"))?;
     Ok(())
 }
 
@@ -494,6 +507,10 @@ fn speculative_pool_exhaustion_is_an_error() -> TestResult {
     let err_b = fill(b);
     let err_c = speculative::alloc(c);
     let used = speculative::stats().used;
+    // The pool refuses a frame it did not hand out.
+    let foreign = arch::mm::alloc_frames(1, 1).ok_or("out of frames")?;
+    let err_foreign = speculative::free(a, foreign);
+    arch::mm::free_frames(foreign, 1).map_err(|e| alloc::format!("free foreign: {e:?}"))?;
     for (d, phys) in held.drain(..) {
         speculative::free(d, phys).map_err(|e| alloc::format!("free: {e:?}"))?;
     }
@@ -503,6 +520,10 @@ fn speculative_pool_exhaustion_is_an_error() -> TestResult {
     ensure!(err_a == domain_full, "domain a: {err_a:?}");
     ensure!(err_b == domain_full, "domain b: {err_b:?}");
     ensure!(err_c == Err(pool_full), "domain c: {err_c:?}");
+    ensure!(
+        err_foreign == Err(SpecAllocError::NotPoolFrame),
+        "foreign frame: {err_foreign:?}"
+    );
     ensure!(
         used == DEFAULT_CAP_FRAMES,
         "pool held {used} frames, cap {DEFAULT_CAP_FRAMES}"

@@ -41,9 +41,10 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         println!("jako: limine base revision {revision}");
     }
     println!(
-        "jako: memory: {} MiB usable, {} MiB free",
+        "jako: memory: {} MiB usable, {} MiB free, {} KiB frame metadata",
         info.memory.usable_bytes >> 20,
-        (info.memory.free_frames * 4096) >> 20
+        (info.memory.free_frames * 4096) >> 20,
+        info.memory.meta_bytes >> 10
     );
     println!(
         "jako: tsc {}.{:03} MHz, lapic timer {} kHz",

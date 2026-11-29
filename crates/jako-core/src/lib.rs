@@ -17,3 +17,4 @@ extern crate alloc;
 pub mod cap;
 pub mod elf;
 pub mod sched;
+pub mod smp;

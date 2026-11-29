@@ -168,8 +168,14 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - a domain-aware core-scheduling hook for M6.
 - **`jako-mm`:** a buddy allocator with per-frame metadata (refcount, owner pool) replaces `BitmapFrameAllocator` and folds in `FrameRefcounts`. Per-CPU frame caches sit on top.
 - **Done when:**
-  - (a) host tests: the buddy allocator agrees with a model over randomized allocate/free/split/merge sequences, including refcounts, and it never leaks or double-frees;
-  - (b) `jako-core` randomized tests: no thread is lost or run on two CPUs at once, and the scheduler-class priority invariants still hold across CPUs;
+  - ✅ (a) host tests: the buddy allocator agrees with a model over randomized allocate/free/split/merge sequences, including refcounts, and it never leaks or double-frees.
+    - `jako-mm::buddy`: 16-byte `FrameMeta` per frame (state, refcount, owner, free-list links), orders 0–18.
+    - `check()` verifies every invariant after each of the 20k random steps. Two planted bugs (no merging, no double-free check) make the tests fail.
+    - It is in the kernel: the bitmap allocator and the separate refcount table are gone, and the speculative pool tags and checks its frames' owner. About 2 MiB of metadata on a 512 MB VM.
+  - (b) `jako-core` randomized tests: no thread is lost or run on two CPUs at once, and the scheduler-class priority invariants still hold across CPUs.
+    - Host side done: `jako-core::smp::SmpScheduler` has per-CPU queues, work stealing, cross-CPU strict priority, and the core-scheduling eviction protocol.
+    - 100k random steps on 4 CPUs (2 SMT pairs, 3 domains) check placement, priority and core scheduling after every step. Planted bugs (no core scheduling, no stealing) make the tests fail.
+    - Not yet wired into the kernel, which still uses the single-CPU `Scheduler` until APs come up.
   - (c) in-kernel, with `-smp 4`: all APs come up, and a stress test of COW faults, `munmap` and thread migration across CPUs finds no stale TLB entry (a write through an unmapped page always faults);
   - (d) all M2–M5 boot tests pass with `-smp 1` and `-smp 4`, and frame accounting returns to baseline;
   - (e) the core-scheduling hook never runs two trust domains on sibling CPUs at once in a randomized test.

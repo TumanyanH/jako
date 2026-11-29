@@ -297,7 +297,7 @@ stateDiagram-v2
   - Coming in M1: memory map, HHDM offset, RSDP and framebuffer, plus GDT, TSS and IDT setup.
 
 ### Memory
-- Physical frame allocator: a bitmap allocator in `jako-mm` as of M1. It is replaced in M5b by a buddy allocator with per-frame metadata (ADR-0023).
+- Physical frame allocator: a buddy allocator in `jako-mm` (M5b, ADR-0023). Each frame has a 16-byte metadata entry holding its state, its COW refcount, an owner tag and the free-list links. It replaced the M1 bitmap allocator and the separate refcount table.
 - Real x86_64 4-level page tables (5-level later).
 - **COW:** shared pages are mapped read-only with a software-available PTE bit marking them COW. On a write fault the kernel copies the page if refcount > 1, otherwise flips it to writable.
   - `fork` and `snapshot` share all user pages COW.
