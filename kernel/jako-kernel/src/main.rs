@@ -79,34 +79,100 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         arch::timer::start_periodic(TICK_HZ);
         arch::cpu::enable_interrupts();
         println!("jako: scheduler running at {TICK_HZ} Hz");
-        run_first_program();
+        let (cmd, reason) = run_first_program();
+        if cmd.exit {
+            let ok = reason == Some(proc::ExitReason::Exited(0));
+            arch::qemu::exit(if ok {
+                arch::qemu::ExitCode::Success
+            } else {
+                arch::qemu::ExitCode::Failure
+            });
+        }
+        println!("jako: idle (no input yet); Ctrl-A X quits QEMU");
         loop {
             proc::sleep_ticks(u64::from(TICK_HZ) * 3600);
         }
     }
 }
 
-/// Run the first user program (`/sbin/wasmrt /bin/hello.wasm`) to
-/// completion. This is a stand-in for a real init process.
+/// The first program when the command line names none.
 #[cfg(not(feature = "test-boot"))]
-fn run_first_program() {
-    const ARGS: &str = "/bin/hello.wasm";
-    let Some(runtime) = vfs::read_file("/sbin/wasmrt") else {
-        println!("jako: no /sbin/wasmrt; nothing to run");
-        return;
+const DEFAULT_PROGRAM: &str = "/bin/hello.wasm";
+
+/// The kernel command line: `[jako.exit] [--] [PROGRAM ARGS...]`.
+///
+/// - `PROGRAM` is a path in the initramfs. A `.wasm` module runs under
+///   `/sbin/wasmrt`; anything else is loaded as a native ELF.
+/// - `jako.exit` powers QEMU off when the program ends, with a success
+///   status only if it exited with 0 (for scripts; `cargo xtask run --exit`).
+#[cfg(not(feature = "test-boot"))]
+struct Cmdline<'a> {
+    exit: bool,
+    program: &'a str,
+    args: &'a str,
+}
+
+#[cfg(not(feature = "test-boot"))]
+fn parse_cmdline(line: &str) -> Cmdline<'_> {
+    let mut rest = line.trim();
+    let mut exit = false;
+    loop {
+        let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        match word {
+            "jako.exit" => exit = true,
+            "--" => {
+                rest = tail.trim_start();
+                break;
+            }
+            _ => break,
+        }
+        rest = tail.trim_start();
+    }
+    let (program, args) = rest.split_once(' ').unwrap_or((rest, ""));
+    Cmdline {
+        exit,
+        program: if program.is_empty() {
+            DEFAULT_PROGRAM
+        } else {
+            program
+        },
+        args: args.trim(),
+    }
+}
+
+/// Run the program the command line names (default `/bin/hello.wasm`) to
+/// completion. This is a stand-in for a real init process. Returns the
+/// command line and the exit reason, if the program ran.
+#[cfg(not(feature = "test-boot"))]
+fn run_first_program() -> (Cmdline<'static>, Option<proc::ExitReason>) {
+    let cmd = parse_cmdline(arch::boot::cmdline());
+    let (image_path, args) = if cmd.program.ends_with(".wasm") {
+        let args = if cmd.args.is_empty() {
+            alloc::string::String::from(cmd.program)
+        } else {
+            alloc::format!("{} {}", cmd.program, cmd.args)
+        };
+        ("/sbin/wasmrt", args)
+    } else {
+        (cmd.program, alloc::string::String::from(cmd.args))
     };
-    let id = match proc::spawn_elf(runtime, ARGS, jako_core::sched::Class::Normal) {
+    println!("jako: running {} {}", image_path, args);
+    let Some(image) = vfs::read_file(image_path) else {
+        println!("jako: no {image_path} in the initramfs");
+        return (cmd, None);
+    };
+    let id = match proc::spawn_elf(image, &args, jako_core::sched::Class::Normal) {
         Ok(id) => id,
         Err(e) => {
-            println!("jako: starting /sbin/wasmrt failed: {e:?}");
-            return;
+            println!("jako: starting {image_path} failed: {e:?}");
+            return (cmd, None);
         }
     };
     loop {
         if let Some((reason, _)) = proc::with_process(id, |p| p.exit).flatten() {
-            println!("jako: /sbin/wasmrt {ARGS}: {reason:?}");
+            println!("jako: {image_path} {args}: {reason:?}");
             let _ = proc::collect(id);
-            return;
+            return (cmd, Some(reason));
         }
         proc::sleep_ticks(10);
     }

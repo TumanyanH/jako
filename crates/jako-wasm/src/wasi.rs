@@ -27,9 +27,12 @@ const EINVAL: u16 = 28;
 const EISDIR: u16 = 31;
 const ENAMETOOLONG: u16 = 37;
 const ENOENT: u16 = 44;
+const EEXIST: u16 = 20;
 const ENOMEM: u16 = 48;
+const ENOSPC: u16 = 51;
 const ENOSYS: u16 = 52;
 const ENOTDIR: u16 = 54;
+const ENOTEMPTY: u16 = 55;
 const EPERM: u16 = 63;
 const ERANGE: u16 = 68;
 const EROFS: u16 = 69;
@@ -52,6 +55,9 @@ pub fn wasi_errno(e: Errno) -> u16 {
         Errno::NameTooLong => ENAMETOOLONG,
         Errno::NotCapable => ENOTCAPABLE,
         Errno::Range => ERANGE,
+        Errno::Exist => EEXIST,
+        Errno::NotEmpty => ENOTEMPTY,
+        Errno::NoSpace => ENOSPC,
     }
 }
 

@@ -7,8 +7,9 @@
 use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::request::{
-    BootloaderInfoRequest, FirmwareTypeRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
-    MpRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+    BootloaderInfoRequest, ExecutableCmdlineRequest, FirmwareTypeRequest, HhdmRequest,
+    MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker,
+    StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -46,6 +47,11 @@ static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MODULES: ModuleRequest = ModuleRequest::new();
+
+/// The kernel command line (`cmdline:` in `limine.conf`).
+#[used]
+#[unsafe(link_section = ".requests")]
+static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 
 /// Other CPUs: Limine parks them until `smp::start_aps` writes their
 /// `goto_address`.
@@ -196,4 +202,12 @@ pub(crate) fn mp_cpus() -> Option<&'static [&'static limine::mp::Cpu]> {
 /// The bootstrap CPU's APIC id, if Limine answered the MP request.
 pub(crate) fn mp_bsp_lapic_id() -> Option<u32> {
     MP.get_response().map(|r| r.bsp_lapic_id())
+}
+
+/// The kernel command line, or `""` if there is none or it is not UTF-8.
+pub fn cmdline() -> &'static str {
+    CMDLINE
+        .get_response()
+        .and_then(|r| r.cmdline().to_str().ok())
+        .unwrap_or("")
 }

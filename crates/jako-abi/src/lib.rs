@@ -112,10 +112,16 @@ pub enum Errno {
     NotCapable = 13,
     /// The output buffer is too small.
     Range = 14,
+    /// The name already exists.
+    Exist = 15,
+    /// The directory is not empty.
+    NotEmpty = 16,
+    /// The filesystem is full (its size or inode cap).
+    NoSpace = 17,
 }
 
 impl Errno {
-    const ALL: [Errno; 14] = [
+    const ALL: [Errno; 17] = [
         Errno::NoSys,
         Errno::Inval,
         Errno::Fault,
@@ -130,6 +136,9 @@ impl Errno {
         Errno::NameTooLong,
         Errno::NotCapable,
         Errno::Range,
+        Errno::Exist,
+        Errno::NotEmpty,
+        Errno::NoSpace,
     ];
 
     /// The value placed in `rax`: `-(errno)` as a two's-complement u64.

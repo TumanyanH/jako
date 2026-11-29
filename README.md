@@ -60,8 +60,8 @@ LICENSES/ license texts and the Jako syscall note
 ```sh
 cargo xtask build        # kernel for x86_64-unknown-none  (--release optional)
 cargo xtask iso          # hybrid BIOS+UEFI ISO in build/jako.iso
-cargo xtask run          # boot in QEMU, serial on stdio; --uefi for OVMF; Ctrl-A X quits
-cargo xtask test-boot    # headless boot test under BIOS and UEFI
+cargo xtask run          # boot in QEMU, serial on stdio (see "Running" below)
+cargo xtask test-boot    # headless boot test: BIOS and UEFI, 1 and 4 CPUs
 cargo xtask test-host    # cargo test on the portable crates
 cargo xtask spdx-check   # SPDX header + per-path license check
 cargo xtask trace-ebpf   # eBPF object for jako-trace-harness (nightly + bpf-linker)
@@ -75,7 +75,40 @@ Host requirements:
 - Limine 12.x (`/usr/share/limine`, or set `JAKO_LIMINE_DIR`);
 - OVMF (`/usr/share/edk2/x64`, or set `JAKO_OVMF_DIR`), for UEFI boots;
 - `cargo-deny`;
-- the `wasm32-wasip1` Rust target, for the example apps.
+- the `wasm32-wasip1` Rust target, for the example apps (also listed in `rust-toolchain.toml`).
+
+## Running
+
+`cargo xtask run` builds the ISO and boots it in QEMU, with the serial console on your terminal.
+
+The kernel runs one program from the initramfs and then idles: there is no input or shell yet.
+- The default program is `/bin/hello.wasm`.
+- Anything after `--` names the program and its arguments. A `.wasm` module runs under `/sbin/wasmrt`; any other path is loaded as a native ELF.
+
+Quit with Ctrl-A X. Ctrl-A C switches to the QEMU monitor.
+
+```sh
+cargo xtask run                                      # hello.wasm on 1 CPU
+cargo xtask run --smp=4 -- /bin/cat.wasm /etc/motd   # another program, 4 CPUs
+cargo xtask run --smp=4,cores=2,threads=2 --mem=1G   # 2 SMT cores, 1 GiB
+cargo xtask run --kvm --smp=4                        # hardware virtualization
+cargo xtask run --exit -- /bin/analyze.wasm /bin/cat.wasm   # power off when done
+cargo xtask run --tests --kvm --smp=4                # the in-kernel tests, interactively
+cargo xtask run --gdb                                # paused, GDB stub on :1234
+```
+
+| Option | Effect |
+|---|---|
+| `--uefi` | boot through OVMF instead of BIOS |
+| `--smp=N` | QEMU `-smp` value (default `1`) |
+| `--mem=SIZE` | guest memory (default `512M`) |
+| `--kvm` | `-accel kvm -cpu host`; needs read/write access to `/dev/kvm` |
+| `--gdb` | start paused with a GDB stub on `:1234`; xtask prints the `gdb` command to attach |
+| `--tests` | boot the `test-boot` kernel, which runs the in-kernel tests |
+| `--exit` | power QEMU off when the program ends; xtask exits 0 only if the program exited with 0 |
+| `--release` | release-mode kernel |
+
+xtask passes the program to the kernel through the Limine `cmdline:` (`[jako.exit] [--] PROGRAM ARGS...`).
 
 ## License
 

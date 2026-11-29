@@ -25,6 +25,8 @@ const LIMINE_MAJOR: &str = "12";
 /// Exit status QEMU reports when the kernel writes `ExitCode::Success` (0x10)
 /// to isa-debug-exit: `(0x10 << 1) | 1`.
 const QEMU_SUCCESS: i32 = 33;
+/// Exit status QEMU reports when the kernel writes `ExitCode::Failure` (0x11).
+const QEMU_FAILURE: i32 = 35;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
 /// QEMU `-smp` settings every boot test runs with.
 const BOOT_TEST_SMP: [&str; 2] = ["1", "4,sockets=1,cores=2,threads=2"];
@@ -38,7 +40,9 @@ commands:
   build        build the kernel for x86_64-unknown-none
   iso          build the kernel, runtime, WASM apps, initramfs and a BIOS+UEFI ISO
   initramfs    build only build/initramfs.tar
-  run          build the ISO and boot it in QEMU (serial on stdio, Ctrl-A X to quit)
+  run          build the ISO and boot it in QEMU (serial on stdio, Ctrl-A X to quit);
+               `run [options] -- PROGRAM ARGS...` runs PROGRAM from the initramfs
+               (a .wasm module runs under /sbin/wasmrt), default /bin/hello.wasm
   test-boot    headless boot test under BIOS and UEFI, with 1 and 4 CPUs;
                pass = banner + success exit
   test-host    cargo test for the portable crates
@@ -49,7 +53,13 @@ commands:
 options:
   --release    build the kernel in release mode
   --uefi       (run) boot with OVMF instead of BIOS
-  --smp=N      (run) QEMU -smp value (default: 1)
+  --smp=N      (run) QEMU -smp value, e.g. 4 or 4,cores=2,threads=2 (default: 1)
+  --mem=SIZE   (run) guest memory, e.g. 512M or 4G (default: 512M)
+  --kvm        (run) use KVM (-accel kvm -cpu host) instead of TCG
+  --gdb        (run) start paused with a GDB stub on :1234
+  --tests      (run) boot the test-boot kernel (runs the in-kernel tests)
+  --exit       (run) power off when the program ends; the exit status is the
+               program's (0 only if it exited with 0)
 
 environment:
   JAKO_LIMINE_DIR  Limine binaries directory  (default: /usr/share/limine)
@@ -70,6 +80,33 @@ struct Opts {
     uefi: bool,
     /// QEMU `-smp` value for `run`.
     smp: String,
+    /// Guest memory for `run`.
+    mem: String,
+    /// `run`: use KVM.
+    kvm: bool,
+    /// `run`: start paused with a GDB stub.
+    gdb: bool,
+    /// `run`: boot the test-boot kernel.
+    tests: bool,
+    /// `run`: power off when the program ends.
+    exit: bool,
+    /// `run`: the program and its arguments (after `--`).
+    program: Vec<String>,
+}
+
+impl Opts {
+    /// The kernel command line for `run` (see `kernel_main`).
+    fn cmdline(&self) -> String {
+        let mut parts = Vec::new();
+        if self.exit {
+            parts.push(String::from("jako.exit"));
+        }
+        if !self.program.is_empty() {
+            parts.push(String::from("--"));
+            parts.extend(self.program.iter().cloned());
+        }
+        parts.join(" ")
+    }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -82,13 +119,21 @@ fn main() -> ExitCode {
     };
     let mut opts = Opts {
         smp: String::from("1"),
+        mem: String::from("512M"),
         ..Opts::default()
     };
-    for arg in args {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--release" => opts.release = true,
             "--uefi" => opts.uefi = true,
+            "--kvm" => opts.kvm = true,
+            "--gdb" => opts.gdb = true,
+            "--tests" => opts.tests = true,
+            "--exit" => opts.exit = true,
+            "--" => opts.program = args.by_ref().collect(),
             a if a.starts_with("--smp=") => opts.smp = String::from(&a["--smp=".len()..]),
+            a if a.starts_with("--mem=") => opts.mem = String::from(&a["--mem=".len()..]),
             other => {
                 eprintln!("xtask: unknown option `{other}`\n\n{HELP}");
                 return ExitCode::from(2);
@@ -326,10 +371,25 @@ fn build_iso(opts: &Opts, test_boot: bool) -> Result<PathBuf> {
 
     copy(&kernel, &iso_root.join("boot").join(KERNEL_CRATE))?;
     copy(&initramfs, &iso_root.join("boot/initramfs.tar"))?;
-    copy(
-        &root().join("kernel/jako-arch-x86_64/limine.conf"),
-        &boot_limine.join("limine.conf"),
-    )?;
+    // limine.conf, plus the kernel command line for `run`.
+    let conf_src = root().join("kernel/jako-arch-x86_64/limine.conf");
+    let mut conf =
+        fs::read_to_string(&conf_src).map_err(|e| format!("{}: {e}", conf_src.display()))?;
+    let cmdline = if test_boot {
+        String::new()
+    } else {
+        opts.cmdline()
+    };
+    if cmdline.contains(['\n', '\r']) {
+        return Err(String::from(
+            "the program arguments may not contain newlines",
+        ));
+    }
+    if !cmdline.is_empty() {
+        conf.push_str(&format!("    cmdline: {cmdline}\n"));
+    }
+    let conf_dst = boot_limine.join("limine.conf");
+    fs::write(&conf_dst, conf).map_err(|e| format!("{}: {e}", conf_dst.display()))?;
     for file in [
         "limine-bios.sys",
         "limine-bios-cd.bin",
@@ -381,8 +441,18 @@ fn build_iso(opts: &Opts, test_boot: bool) -> Result<PathBuf> {
 /// `serial` is the QEMU `-serial` backend: `mon:stdio` for interactive runs
 /// (Ctrl-A X quits), plain `stdio` for captured test boots.
 fn qemu(iso: &Path, firmware: Firmware, smp: &str, serial: &str) -> Result<Command> {
+    qemu_with_mem(iso, firmware, smp, "512M", serial)
+}
+
+fn qemu_with_mem(
+    iso: &Path,
+    firmware: Firmware,
+    smp: &str,
+    mem: &str,
+    serial: &str,
+) -> Result<Command> {
     let mut cmd = Command::new(env_or("JAKO_QEMU", "qemu-system-x86_64"));
-    cmd.args(["-M", "q35", "-m", "512M", "-smp", smp])
+    cmd.args(["-M", "q35", "-m", mem, "-smp", smp])
         .arg("-cdrom")
         .arg(iso)
         .args(["-serial", serial, "-display", "none", "-no-reboot"])
@@ -404,14 +474,57 @@ fn qemu(iso: &Path, firmware: Firmware, smp: &str, serial: &str) -> Result<Comma
 }
 
 fn run(opts: &Opts) -> Result {
-    let iso = build_iso(opts, false)?;
+    let kernel = build_kernel(opts, opts.tests)?;
+    let iso = build_iso(opts, opts.tests)?;
     let firmware = if opts.uefi {
         Firmware::Uefi
     } else {
         Firmware::Bios
     };
-    // Serial is on stdio. The default build halts after booting; quit with Ctrl-A X.
-    run_cmd(&mut qemu(&iso, firmware, &opts.smp, "mon:stdio")?)
+    // Serial and the QEMU monitor share stdio (Ctrl-A C switches, Ctrl-A X quits).
+    let mut cmd = qemu_with_mem(&iso, firmware, &opts.smp, &opts.mem, "mon:stdio")?;
+    if opts.kvm {
+        let kvm = Path::new("/dev/kvm");
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(kvm)
+            .is_err()
+        {
+            return Err(String::from(
+                "--kvm: cannot open /dev/kvm (is KVM enabled, and are you in the kvm group?)",
+            ));
+        }
+        cmd.args(["-accel", "kvm", "-cpu", "host"]);
+    }
+    if opts.gdb {
+        cmd.args(["-s", "-S"]);
+        println!("xtask: QEMU is paused with a GDB stub on :1234. In another terminal:");
+        println!(
+            "xtask:   gdb {} -ex 'target remote :1234' -ex continue",
+            kernel.display()
+        );
+    }
+    if !opts.tests {
+        let cmdline = opts.cmdline();
+        if !cmdline.is_empty() {
+            println!("xtask: kernel command line: {cmdline}");
+        }
+    }
+    let shown = format!("{cmd:?}");
+    let status = cmd
+        .status()
+        .map_err(|e| format!("cannot run {shown}: {e}"))?;
+    // The kernel reports through isa-debug-exit: (code << 1) | 1.
+    match status.code() {
+        Some(0) => Ok(()), // quit from the monitor (Ctrl-A X)
+        Some(QEMU_SUCCESS) => {
+            println!("xtask: the kernel reported success");
+            Ok(())
+        }
+        Some(QEMU_FAILURE) => Err(String::from("the kernel reported failure")),
+        _ => Err(format!("{shown} failed with {status}")),
+    }
 }
 
 /// Boot headless with a timeout. Pass = QEMU exits with the success code and

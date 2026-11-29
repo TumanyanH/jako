@@ -264,6 +264,11 @@ dependencies = [
 [[package]]
 name = "jako-speculation"
 version = "0.0.0"
+dependencies = [
+ "jako-intent-graph",
+ "jako-mm",
+ "jako-recovery",
+]
 
 [[package]]
 name = "jako-trace-harness"

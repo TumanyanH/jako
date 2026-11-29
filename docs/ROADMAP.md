@@ -203,7 +203,17 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - in-kernel bounded slice evaluation for level B (ADR-0027);
   - a writable versioned RAM filesystem, `jako-fs::tmpfs` (ADR-0028).
 - **Done when:**
-  - (a) host property tests: random interleavings of branch reads and concurrent writes; every branch whose read-set went stale aborts, and no valid branch is rejected without cause;
+  - ✅ (a) host property tests: random interleavings of branch reads and concurrent writes; every branch whose read-set went stale aborts, and no valid branch is rejected without cause.
+    - `jako-speculation::engine`: 8 seeds × 30k random steps check every level-B branch against a model of the five commit checks, with:
+      - concurrent writers, capability revocations and inconsistent reads;
+      - read-set overflow, volatile values, memory-pressure drops, governor refills and reaping.
+    - Each step checks the decision and its abort reason.
+    - Every committed result equals what non-speculative execution produces at commit time, byte for byte.
+    - Memory accounting returns to zero.
+    - Level A (per-object promotion, domain isolation) has its own randomized model test.
+    - Planted bugs (no read-set validation, no capability check, level A ignoring versions) make the tests fail.
+    - `jako-recovery`: the branch state machine (full transition table) and a capped, fallible arena.
+    - `jako-fs::tmpfs` (ADR-0028): a writable RAM filesystem versioned per metadata, directory entries, size and 4 KiB page. Its soundness property test re-runs every earlier read whose recorded versions are unchanged, after each of 20k random mutations, and gets identical results.
   - (b) in-kernel, results committed for a scripted workload are byte-identical to the same workload with `spec=off`;
   - (c) memory-pressure injection aborts every branch within 1 ms, and frame and arena accounting returns to baseline;
   - (d) on simulated battery, `spec_budget=0` produces zero speculative dispatches;

@@ -91,6 +91,9 @@ The name follows the header directly.
 | 12 | `NameTooLong` | path > 4096 bytes or a component > 255 bytes | 37 `ENAMETOOLONG` |
 | 13 | `NotCapable` | path escapes the handle's directory | 76 `ENOTCAPABLE` |
 | 14 | `Range` | output buffer too small | 68 `ERANGE` |
+| 15 | `Exist` | the name already exists | 20 `EEXIST` |
+| 16 | `NotEmpty` | the directory is not empty | 55 `ENOTEMPTY` |
+| 17 | `NoSpace` | the filesystem is full (size or inode cap) | 51 `ENOSPC` |
 
 ## Process exit codes with a fixed meaning (`jako_abi::exit`)
 

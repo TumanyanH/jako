@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Portable read-only filesystem: ustar initramfs reader/writer, inode tree, capability-safe path resolution.
+//! Portable filesystems: the read-only ustar initramfs (reader/writer, inode
+//! tree, capability-safe path resolution) and [`tmpfs`], a writable,
+//! versioned RAM filesystem (ADR-0028).
 //!
 //! The initramfs is a plain POSIX ustar archive, which standard tools can
 //! inspect (`tar tvf`). [`tar::write`] builds one (xtask uses it) and
@@ -21,6 +23,7 @@
 extern crate alloc;
 
 pub mod tar;
+pub mod tmpfs;
 
 use alloc::string::String;
 use alloc::vec::Vec;
