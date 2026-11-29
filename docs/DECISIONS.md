@@ -222,6 +222,68 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - SMP after M7: M6 is single-CPU and would be retrofitted later, and M7's 4-vCPU numbers would really be 1-CPU numbers;
   - keep the bitmap allocator until it is profiled: contiguous allocations and per-frame metadata are needed anyway (for huge pages, DMA, and the speculative pools).
 
+### ADR-0024 — The learner runs in the kernel; graphs persist through a user-space store (closes OPEN-04)
+- **Status:** Decided (2026-11-29, before M6).
+- **Decision:**
+  - **Trace rings:** traced syscalls go into per-CPU trace rings (ARCHITECTURE §4 step 2).
+  - **Learner:** an in-kernel `jako-learner` instance drains the rings off the hot path and answers predictions on the trigger path without any IPC. ADR-0017 already made it `no_std`, integer-only, fallible-allocation-only and memory-capped, which is what running in the kernel requires.
+  - **Persistence** goes through a per-user **store service** in ring 3:
+    - the kernel exports graphs in the ADR-0016 format and imports them with its decode limits;
+    - the service only stores bytes, so a corrupt or hostile file is rejected by the kernel decoder and never trusted;
+    - the 8 MB per-user cap, the wipe command and the per-app opt-out (ARCHITECTURE §8) are enforced in the kernel.
+  - **Feedback:** commit and abort outcomes are fed back into the learner, so confidence is calibrated on observed hit rate.
+- **Alternative:** the learner as a user-space service. That gives a smaller TCB, but every prediction becomes an IPC round trip on exactly the path Jako is trying to shorten.
+
+### ADR-0025 — Admission defaults: 0.6 fixed-point confidence, 32 MB speculative cap (closes OPEN-07 and OPEN-12)
+- **Status:** Decided (2026-11-29, before M6).
+- **Confidence:**
+  - Confidence is a `u16` in units of 1/65536, the same unit as `Hint::LikelyNext::p` and `Prediction::confidence` (INTENT_API).
+  - The M6 admission threshold is **39322 (0.6)**. It is static and the same for every app, so M6 tests are deterministic.
+  - The learner's integer weights and the commit/abort feedback are mapped to this scale.
+  - App hints may raise or lower an app's own predictions, but they never change an operation's class (ARCHITECTURE §7).
+  - An adaptive per-app threshold, driven by measured precision and the waste ratio, comes in M7.
+- **Memory:**
+  - The speculative memory cap is **32 MB** by default. A boot parameter sets it between 16 and 64 MB.
+  - Each trust domain may use at most **50%** of the cap.
+  - Quota frames come from the M5b buddy allocator's speculative pool.
+  - Tests may lower the cap to force memory pressure.
+  - Both numbers get tuned in M7.
+- **Alternatives:**
+  - an adaptive threshold from the start: harder to test deterministically, and it can't be tuned before M7 has measurements anyway;
+  - a cap that scales with RAM: less predictable, and on the 512 MB test machines it would just be the floor.
+
+### ADR-0026 — Apps see only coarse abort counters (closes an INTENT_API open question)
+- **Status:** Decided (2026-11-29, before M6).
+- **Decision:**
+  - An app can read per-app **counters** of its own aborted branches, by coarse class: `Stale` (a read-set object changed), `Mismatch` (the real request differed), `Budget` (CPU, memory or power), `Policy` (domain, revocation, opt-out).
+  - It gets no per-branch reasons, no timestamps and no object ids, so aborts cannot be used as a fine-grained timing or scheduling oracle.
+  - Full per-branch detail is available only through a debug capability, which a normal app doesn't hold.
+- **Alternatives:**
+  - nothing visible to apps: makes tuning hints guesswork;
+  - full reasons: leaks which objects other activity touched, and when.
+
+### ADR-0027 — Level-B slices are evaluated in the kernel by a bounded evaluator
+- **Status:** Decided (2026-11-29, before M6).
+- **Decision:**
+  - Level-B slices are the validated postfix expressions from ADR-0019: at most 64 tokens, no loops, integer operators with WebAssembly wrapping, constants, entry parameters and globals, and linear-memory loads.
+  - `Slice::eval` evaluates them in safe Rust inside the kernel. It reads memory from the branch's COW snapshot of the instance, through the kernel's checked user-memory accessors.
+  - Evaluation is O(tokens) and needs no fuel.
+  - Each memory load the evaluator performs is added to the branch's read-set.
+  - ARCHITECTURE §11 is corrected: a slice is a postfix expression, not a WASM function.
+- **Alternative:** evaluating slices in the app's runtime (ring 3). That keeps the evaluator out of the kernel, but costs a ring crossing per prediction. The evaluator is small enough to audit.
+
+### ADR-0028 — A versioned RAM filesystem for M6 (a first step toward OPEN-15)
+- **Status:** Decided (2026-11-29, before M6).
+- **Decision:** M6 adds a writable, in-memory filesystem (`jako-fs::tmpfs`), mounted next to the read-only initramfs (for example at `/tmp` and `/data`).
+  - Every inode, directory entry and file page range carries the monotonic `version: u64` from ARCHITECTURE §6.
+  - Writes bump those versions, which is what makes speculation results go stale in the kernel tests (M6 (b)) and the M7 workload.
+  - Writes need the `WRITE` right. Speculative branches never hold it (ARCHITECTURE §8).
+  - The data structures are portable and host-tested.
+  - It is not persistent. The persistent versioned COW filesystem with snapshot generations is still OPEN-15, for M8b and M9.
+- **Alternatives:**
+  - decide and build OPEN-15 first: that would delay M6 considerably;
+  - a scripted test object that bumps versions without real writes: apps could never write, and the M7 workload needs writes.
+
 ---
 
 ## Open (each has a recommendation)
@@ -241,15 +303,15 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Original recommendation:** a privileged **user-space WASM service**. `jako-analyzer` compiled to wasm32, and the kernel only consumes a structurally validated manifest. The reason is that parsing untrusted modules should not happen in ring 0.
 - **Alternative:** in the kernel, which is simpler early on but puts the parser in the TCB.
 
-### OPEN-04 — Where the learner runs
-- **Recommendation:** **online, in the kernel**, which keeps hot-path updates and predictions cheap and bounded. Persistence goes through a per-user store service.
+### OPEN-04 — Where the learner runs → decided in ADR-0024
+- **Original recommendation:** **online, in the kernel**, which keeps hot-path updates and predictions cheap and bounded. Persistence goes through a per-user store service.
 - **Alternative:** fully user-space, which means an IPC round trip on every prediction.
 
 ### OPEN-05 — Trace and graph persistence format → decided in ADR-0016
 - **Original recommendation:** a versioned, length-prefixed binary format with a checksum, defined in `jako-intent-graph`, which can be decoded with bounded allocations.
 
-### OPEN-07 — Default speculative memory cap
-- **Recommendation:** **32 MB** default, configurable between 16 and 64 MB, with per-domain quotas of 50% of the cap. These numbers are to be tuned in M7.
+### OPEN-07 — Default speculative memory cap → decided in ADR-0025
+- **Original recommendation:** **32 MB** default, configurable between 16 and 64 MB, with per-domain quotas of 50% of the cap. These numbers are to be tuned in M7.
 
 ### OPEN-08 — Ring-0 WASM (software isolation)
 - **Recommendation:** **not for now.** Ring 3 with hardware isolation (ADR-0002). Revisit after M7 if the cost of crossing between user and kernel space dominates.
@@ -265,8 +327,8 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Current state (M1):** a next-fit bitmap allocator (`jako-mm::BitmapFrameAllocator`), which is simple and verified against a model.
 - **Recommendation:** move to a buddy allocator with per-frame metadata (refcount, owner pool) when M2 adds COW refcounts, or once contiguous allocations show up in profiles.
 
-### OPEN-12 — Default confidence threshold and adaptation
-- **Recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.
+### OPEN-12 — Default confidence threshold and adaptation → decided in ADR-0025
+- **Original recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.
 
 ### OPEN-14 — SMP → decided in ADR-0023
 - **Current state (M2):** a single CPU is assumed. Supporting more CPUs needs:
@@ -278,6 +340,7 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Recommendation:** add SMP after M3 and before M6. Core scheduling for trust domains (ARCHITECTURE §8) needs it.
 
 ### OPEN-15 — Writable versioned filesystem (needed for M8b file undo)
+- **Current state:** M6 adds a non-persistent versioned RAM filesystem (ADR-0028). The persistent filesystem is still open.
 - **Recommendation:** a copy-on-write filesystem whose inode version counters double as snapshot generations (in the spirit of ZFS/btrfs snapshots), so undo and speculation validation share one mechanism.
 - **Alternative:** a write-ahead journal with undo records. That is simpler, but undo depth is then bounded by the journal size.
 

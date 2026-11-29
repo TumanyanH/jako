@@ -333,7 +333,7 @@ stateDiagram-v2
    - the import's base class comes from a table;
    - it is refined by argument analysis. For example, `path_open` with read-only flags is `ReadOnly`, while `path_open` with `O_CREAT` is `Effectful`.
 4. **Backward-slice** each argument through the WASM stack, locals, globals and, conservatively, linear memory. Pointer arguments (paths, buffers) need the slice to compute the bytes in memory, so we slice through the stores that wrote them. Ambiguous aliasing makes the slice "unbounded", which means the site falls back to runtime learning.
-5. Emit a manifest. It contains, per site: class, slice (as a tiny self-contained WASM function), and the slice's inputs (which values from the live instance it needs). The manifest is keyed by the module hash.
+5. Emit a manifest. It contains, per site: class, and slice. The slice is a validated postfix expression of at most 64 tokens over constants, the root function's entry parameters and globals, and linear-memory loads (ADR-0019). The kernel evaluates it with a bounded evaluator against a COW snapshot of the instance (ADR-0027). The manifest is keyed by the module hash.
 
 The analyzer runs as a **user-space WASM service**. `jako-analyzer` is `no_std` and compiles to wasm32. Parsing untrusted modules therefore never happens in ring 0, and the kernel validates the manifest's structure before using it. On the host, the same crate is unit-tested with `cargo test`.
 
@@ -345,7 +345,7 @@ The analyzer runs as a **user-space WASM service**. `jako-analyzer` is `no_std` 
   - first- and second-order Markov chains over syscall templates, with backoff to lower orders and to overall frequency (M4, ADR-0017);
   - a DAG merge of frequent episodes, with edge probabilities and decay (not yet implemented).
 - **Memory:** a few KB to a few MB per app, with a global cap. Least-recently-useful apps are evicted first.
-- **Where it runs:** online, in the kernel (cheap updates and predictions on the hot path), persisted through the per-user store service.
+- **Where it runs:** online, in the kernel (cheap updates and predictions on the hot path), persisted through the per-user store service, which only stores bytes that the kernel decodes and validates (ADR-0024).
 - **Feedback:** every commit and abort is fed back, so a predictor's confidence is calibrated on observed hit rate rather than raw frequency (M6; `Learner::step` already reports where each actual operation ranked).
 - **Measured (M4, host, scripted sessions of 4 real programs):** top-3 next-operation accuracy is 90.6–96.9% overall and 74.4–88.3% on user-data paths, with models of 70–380 KB per app. Order matters: with operations shuffled within each session, top-3 falls to about 5%. See `docs/results/M4.md`.
 

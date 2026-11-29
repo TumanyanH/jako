@@ -179,6 +179,12 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
 - `jako-recovery`: the branch state machine, fallible arenas.
 - Scheduler integration, the budget governor (simulated power and thermal inputs), and the memory-pressure dropper.
 - Side-channel measures: one domain at a time, IBPB/L1D flush hooks, coarse timers in branches.
+- **Fixed by the pre-M6 decisions:**
+  - the in-kernel learner, fed by per-CPU trace rings, with a user-space graph store (ADR-0024);
+  - admission at confidence ≥ 39322/65536 (0.6) and a 32 MB speculative cap with 50% per domain (ADR-0025);
+  - coarse abort counters for apps (ADR-0026);
+  - in-kernel bounded slice evaluation for level B (ADR-0027);
+  - a writable versioned RAM filesystem, `jako-fs::tmpfs` (ADR-0028).
 - **Done when:**
   - (a) host property tests: random interleavings of branch reads and concurrent writes; every branch whose read-set went stale aborts, and no valid branch is rejected without cause;
   - (b) in-kernel, results committed for a scripted workload are byte-identical to the same workload with `spec=off`;

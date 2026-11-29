@@ -176,4 +176,4 @@ hint(&Hint::LikelyNext { after: IntentId::APP_START, next: open_last, p: 52_000 
 ## Open questions
 - Should `PathTemplate` be a string grammar or structured segments? Leaning towards structured segments.
 - Hint authentication: can a library inside an app set hints for the whole app? Probably yes, since it's the same domain.
-- Should apps be able to observe *why* a branch aborted? Exposing the reason helps debugging, but leaks scheduling information, so only coarse reasons would be exposed.
+- ~~Should apps be able to observe *why* a branch aborted?~~ Decided in ADR-0026: apps can read per-app counters by coarse class (`Stale`, `Mismatch`, `Budget`, `Policy`). Per-branch detail needs a debug capability.
