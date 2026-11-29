@@ -92,6 +92,7 @@ flowchart TB
 | `jako-hal` | lib | yes | Safe traits: `PageTable`, `FrameAlloc`, `InterruptController`, `Timer`, `CpuLocal`, `UserContext`. |
 | `jako-arch-x86_64` | lib | no | Limine handoff, 4-level paging, GDT/TSS/IDT, LAPIC/IOAPIC, TSC/HPET, context switch, user entry. |
 | `jako-abi` | lib | yes | Syscall numbers, `Errno`, handles, rights. `MIT OR Apache-2.0`. |
+| `jako-mm` | lib | yes | Memory-management algorithms: frame allocator now; COW refcounts and speculative quota pools later (ADR-0009). |
 | `jako-intent-graph` | lib | yes | Graph types and serialization. |
 | `jako-learner` | lib | yes | Trace processing and predictors. |
 | `jako-analyzer` | lib | yes | Static WASM analysis. Also builds for wasm32. |
@@ -106,6 +107,7 @@ Changes from the initial proposal:
 - **Added `jako-hal`**, for portability.
 - **Added `jako-abi`**, a stable, permissively licensed uapi analogue.
 - **Added `jako-wasm`**, to isolate the engine choice.
+- **Added `jako-mm`** (in M1), so allocation algorithms are host-testable safe code (ADR-0009).
 - **Added `jako-trace-harness`.**
 - **No separate sandbox crate.** COW sandboxes are a kernel VM feature exposed to `jako-speculation` through a trait, which keeps the engine host-testable.
 
@@ -288,7 +290,7 @@ stateDiagram-v2
   - Coming in M1: memory map, HHDM offset, RSDP and framebuffer, plus GDT, TSS and IDT setup.
 
 ### Memory
-- Physical frame allocator: a bitmap or buddy allocator with per-frame refcounts.
+- Physical frame allocator: a bitmap allocator in `jako-mm` as of M1. A buddy allocator with per-frame refcounts follows (OPEN-11).
 - Real x86_64 4-level page tables (5-level later).
 - **COW:** shared pages are mapped read-only with a software-available PTE bit marking them COW. On a write fault the kernel copies the page if refcount > 1, otherwise flips it to writable.
   - `fork` and `snapshot` share all user pages COW.

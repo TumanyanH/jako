@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! 16550 UART driver for COM1, the early kernel console.
 //!
-//! M0 runs on a single CPU with interrupts disabled, so writes need no lock.
-//! M1 adds a spinlock once interrupts and SMP exist.
+//! Each `write_str` holds an interrupt-safe lock, so lines from different
+//! contexts don't interleave mid-string. If the lock can't be taken (e.g. a
+//! panic while printing), output proceeds unlocked rather than hanging.
 
 use crate::port::Port8;
+use crate::sync::IrqSpinLock;
 use core::fmt;
 
 const COM1: u16 = 0x3F8;
@@ -18,6 +20,8 @@ const MODEM_CTRL: u16 = 4;
 const LINE_STATUS: u16 = 5;
 
 const LSR_TX_EMPTY: u8 = 1 << 5;
+
+static LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
 fn reg(offset: u16) -> Port8 {
     // SAFETY: COM1 (0x3F8..=0x3FF) is the standard PC serial port. These
@@ -54,6 +58,7 @@ pub struct Serial;
 
 impl fmt::Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        let _guard = LOCK.try_lock_for(10_000_000);
         for byte in s.bytes() {
             if byte == b'\n' {
                 write_byte(b'\r');

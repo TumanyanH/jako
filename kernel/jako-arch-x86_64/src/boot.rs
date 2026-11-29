@@ -7,8 +7,8 @@
 use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::request::{
-    BootloaderInfoRequest, FirmwareTypeRequest, RequestsEndMarker, RequestsStartMarker,
-    StackSizeRequest,
+    BootloaderInfoRequest, FirmwareTypeRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker,
+    RequestsStartMarker, StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -36,6 +36,14 @@ static BOOTLOADER_INFO: BootloaderInfoRequest = BootloaderInfoRequest::new();
 static FIRMWARE_TYPE: FirmwareTypeRequest = FirmwareTypeRequest::new();
 
 #[used]
+#[unsafe(link_section = ".requests")]
+static HHDM: HhdmRequest = HhdmRequest::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
+
+#[used]
 #[unsafe(link_section = ".requests_end_marker")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
@@ -59,22 +67,61 @@ pub struct BootInfo {
     pub base_revision: Option<u64>,
     /// Firmware type.
     pub firmware: Firmware,
+    /// Physical memory after the frame allocator came up.
+    pub memory: crate::mm::MemoryInfo,
+    /// Measured TSC frequency in Hz.
+    pub tsc_hz: u64,
 }
 
-/// Early boot: bring up the console and check the protocol revision.
-/// Called exactly once, from `_start` (see [`crate::entry_point`]).
+fn fatal(message: core::fmt::Arguments<'_>) -> ! {
+    use core::fmt::Write;
+    let _ = writeln!(crate::serial::Serial, "jako: fatal boot error: {message}");
+    crate::qemu::exit(crate::qemu::ExitCode::Failure);
+}
+
+/// Early boot, called exactly once from `_start` (see [`crate::entry_point`]).
+///
+/// Order matters:
+/// 1. console;
+/// 2. protocol check;
+/// 3. CPU tables (GDT/TSS, IDT), so faults are reported from here on;
+/// 4. legacy PIC off;
+/// 5. memory (frames, heap, NX);
+/// 6. LAPIC;
+/// 7. time calibration.
+///
+/// Interrupts stay disabled; the kernel enables them.
 #[doc(hidden)]
 pub fn init() -> BootInfo {
+    crate::cpu::disable_interrupts();
     crate::serial::init();
 
     if !BASE_REVISION.is_supported() {
-        use core::fmt::Write;
-        let _ = writeln!(
-            crate::serial::Serial,
-            "jako: bootloader does not support Limine base revision 3"
-        );
-        crate::qemu::exit(crate::qemu::ExitCode::Failure);
+        fatal(format_args!(
+            "bootloader does not support Limine base revision 3"
+        ));
     }
+
+    crate::gdt::init();
+    crate::trap::init();
+    crate::pic::disable();
+
+    let Some(hhdm) = HHDM.get_response() else {
+        fatal(format_args!("no HHDM response from the bootloader"));
+    };
+    let Some(memory_map) = MEMORY_MAP.get_response() else {
+        fatal(format_args!("no memory map from the bootloader"));
+    };
+    crate::mm::paging::init();
+    let memory = match crate::mm::init(memory_map.entries(), hhdm.offset()) {
+        Ok(memory) => memory,
+        Err(e) => fatal(format_args!("memory init failed: {e:?}")),
+    };
+
+    if let Err(e) = crate::apic::init() {
+        fatal(format_args!("mapping the local APIC failed: {e:?}"));
+    }
+    crate::timer::init();
 
     let firmware = match FIRMWARE_TYPE.get_response().map(|r| r.firmware_type()) {
         Some(FirmwareType::X86_BIOS) => Firmware::Bios,
@@ -88,5 +135,7 @@ pub fn init() -> BootInfo {
             .map(|r| (r.name(), r.version())),
         base_revision: BASE_REVISION.loaded_revision(),
         firmware,
+        memory,
+        tsc_hz: crate::timer::tsc_hz(),
     }
 }

@@ -20,6 +20,7 @@ version = "0.0.0"
 name = "jako-arch-x86_64"
 version = "0.0.0"
 dependencies = [
+ "jako-mm",
  "limine",
 ]
 
@@ -44,6 +45,10 @@ dependencies = [
 
 [[package]]
 name = "jako-learner"
+version = "0.0.0"
+
+[[package]]
+name = "jako-mm"
 version = "0.0.0"
 
 [[package]]

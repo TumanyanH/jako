@@ -6,6 +6,7 @@ members = [
     "kernel/jako-hal",
     "kernel/jako-arch-x86_64",
     "crates/jako-abi",
+    "crates/jako-mm",
     "crates/jako-intent-graph",
     "crates/jako-learner",
     "crates/jako-analyzer",
@@ -22,6 +23,7 @@ members = [
 default-members = [
     "kernel/jako-hal",
     "crates/jako-abi",
+    "crates/jako-mm",
     "crates/jako-intent-graph",
     "crates/jako-learner",
     "crates/jako-analyzer",

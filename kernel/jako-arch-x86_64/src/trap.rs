@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Interrupt descriptor table, trap entry stubs and dispatch.
+//!
+//! Every vector 0..=255 gets an assembly stub. The stub pushes a uniform
+//! [`TrapFrame`] and calls [`trap_dispatch`]. Unhandled exceptions become
+//! `panic!`, which ends in the kernel's panic handler.
+
+use crate::gdt::{DOUBLE_FAULT_IST, DescriptorTablePointer, KERNEL_CS};
+use crate::sync::{BootCell, IrqSpinLock};
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Vector of the LAPIC timer interrupt.
+pub const TIMER_VECTOR: u8 = 0x20;
+/// Vector of LAPIC spurious interrupts (no EOI).
+pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// The legacy PICs are remapped to 0x30..0x40 and fully masked; only their
+/// spurious IRQ 7 / 15 can still arrive.
+pub(crate) const PIC_BASE: u8 = 0x30;
+
+const PAGE_FAULT: u64 = 14;
+const DOUBLE_FAULT: u64 = 8;
+const BREAKPOINT: u64 = 3;
+
+/// Register state saved on trap entry, in stack order (lowest address first).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct TrapFrame {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub vector: u64,
+    /// CPU-pushed error code, or 0 for vectors without one.
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// Stubs. Vectors where the CPU pushes an error code skip the dummy push.
+global_asm!(
+    r#"
+    .altmacro
+    .macro TRAP_NOERR n
+    .p2align 4
+    jako_trap_\n:
+        push 0
+        push \n
+        jmp jako_trap_common
+    .endm
+
+    .macro TRAP_ERR n
+    .p2align 4
+    jako_trap_\n:
+        push \n
+        jmp jako_trap_common
+    .endm
+
+    .section .text.jako_traps, "ax"
+    .irp n, 8, 10, 11, 12, 13, 14, 17, 21, 29, 30
+        TRAP_ERR \n
+    .endr
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 9, 15, 16, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 31
+        TRAP_NOERR \n
+    .endr
+    .set jako_trap_i, 32
+    .rept 224
+        TRAP_NOERR %jako_trap_i
+        .set jako_trap_i, jako_trap_i + 1
+    .endr
+
+    jako_trap_common:
+        push r15
+        push r14
+        push r13
+        push r12
+        push r11
+        push r10
+        push r9
+        push r8
+        push rbp
+        push rdi
+        push rsi
+        push rdx
+        push rcx
+        push rbx
+        push rax
+        mov rdi, rsp
+        cld
+        call {dispatch}
+        pop rax
+        pop rbx
+        pop rcx
+        pop rdx
+        pop rsi
+        pop rdi
+        pop rbp
+        pop r8
+        pop r9
+        pop r10
+        pop r11
+        pop r12
+        pop r13
+        pop r14
+        pop r15
+        add rsp, 16
+        iretq
+
+    .section .rodata.jako_traps, "a"
+    .p2align 3
+    .global jako_trap_table
+    jako_trap_table:
+    .macro TRAP_ENTRY n
+        .quad jako_trap_\n
+    .endm
+    .set jako_trap_i, 0
+    .rept 256
+        TRAP_ENTRY %jako_trap_i
+        .set jako_trap_i, jako_trap_i + 1
+    .endr
+    .purgem TRAP_NOERR
+    .purgem TRAP_ERR
+    .purgem TRAP_ENTRY
+    .noaltmacro
+    .text
+    "#,
+    dispatch = sym trap_dispatch,
+);
+
+unsafe extern "C" {
+    /// Addresses of the 256 stubs, in vector order (defined above).
+    static jako_trap_table: [u64; 256];
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    _reserved: u32,
+}
+
+const EMPTY: IdtEntry = IdtEntry {
+    offset_low: 0,
+    selector: 0,
+    ist: 0,
+    type_attr: 0,
+    offset_mid: 0,
+    offset_high: 0,
+    _reserved: 0,
+};
+
+static IDT: BootCell<[IdtEntry; 256]> = BootCell::new([EMPTY; 256]);
+
+/// Install the IDT. Called once from `boot::init`, after the GDT.
+pub(crate) fn init() {
+    let idt = IDT.as_ptr();
+    // SAFETY: `jako_trap_table` is an immutable, fully initialized table
+    // emitted by the assembly above, so a shared reference to it is valid.
+    let table: &[u64; 256] = unsafe { &jako_trap_table };
+    for (vector, &handler) in table.iter().enumerate() {
+        let entry = IdtEntry {
+            offset_low: handler as u16,
+            selector: KERNEL_CS,
+            ist: if vector as u64 == DOUBLE_FAULT {
+                DOUBLE_FAULT_IST
+            } else {
+                0
+            },
+            type_attr: 0x8E, // present, ring 0, 64-bit interrupt gate
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            _reserved: 0,
+        };
+        // SAFETY: single-threaded early boot (`BootCell` contract); the IDT
+        // is not loaded yet.
+        unsafe { (*idt)[vector] = entry };
+    }
+    let pointer = DescriptorTablePointer {
+        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: idt as u64,
+    };
+    // SAFETY: the IDT is a static filled with valid gates for every vector.
+    unsafe { asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags)) }
+}
+
+static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of `int3` breakpoints handled so far.
+pub fn breakpoint_count() -> u64 {
+    BREAKPOINTS.load(Ordering::Relaxed)
+}
+
+/// Details of a fatal exception, handed to a registered hook.
+#[derive(Debug, Clone, Copy)]
+pub struct ExceptionInfo {
+    /// Exception vector.
+    pub vector: u64,
+    /// CPU error code (0 if none).
+    pub error_code: u64,
+    /// Instruction pointer at the time of the exception.
+    pub rip: u64,
+    /// Stack pointer of the handler frame. For a double fault this lies
+    /// inside the IST stack when the IST mechanism worked.
+    pub handler_rsp: u64,
+}
+
+/// Hook called on a double fault instead of panicking (used by boot tests).
+static DOUBLE_FAULT_HOOK: IrqSpinLock<Option<fn(&ExceptionInfo) -> !>> = IrqSpinLock::new(None);
+
+/// Register a function to run on a double fault. It runs on the IST stack
+/// and must not return.
+pub fn set_double_fault_hook(hook: fn(&ExceptionInfo) -> !) {
+    *DOUBLE_FAULT_HOOK.lock() = Some(hook);
+}
+
+/// Whether `addr` lies inside the double-fault IST stack.
+pub fn on_double_fault_stack(addr: u64) -> bool {
+    let top = crate::gdt::stack_top(&crate::gdt::DOUBLE_FAULT_STACK);
+    let bottom = crate::gdt::DOUBLE_FAULT_STACK.as_ptr() as u64;
+    (bottom..top).contains(&addr)
+}
+
+const EXCEPTION_NAMES: [&str; 32] = [
+    "divide error",
+    "debug",
+    "NMI",
+    "breakpoint",
+    "overflow",
+    "bound range",
+    "invalid opcode",
+    "device not available",
+    "double fault",
+    "coprocessor segment overrun",
+    "invalid TSS",
+    "segment not present",
+    "stack-segment fault",
+    "general protection fault",
+    "page fault",
+    "reserved",
+    "x87 floating point",
+    "alignment check",
+    "machine check",
+    "SIMD floating point",
+    "virtualization",
+    "control protection",
+    "reserved",
+    "reserved",
+    "reserved",
+    "reserved",
+    "reserved",
+    "reserved",
+    "hypervisor injection",
+    "VMM communication",
+    "security",
+    "reserved",
+];
+
+extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    match frame.vector {
+        BREAKPOINT => {
+            // `int3` is a trap: RIP already points past it, so just resume.
+            BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+        }
+        PAGE_FAULT => {
+            let cr2 = crate::cpu::read_cr2();
+            if !crate::mm::probe::fixup(frame, cr2) {
+                panic!(
+                    "page fault at {cr2:#x} (error {:#x}: {}) rip={:#x}",
+                    frame.error_code,
+                    describe_page_fault(frame.error_code),
+                    frame.rip
+                );
+            }
+        }
+        DOUBLE_FAULT => {
+            let info = ExceptionInfo {
+                vector: frame.vector,
+                error_code: frame.error_code,
+                rip: frame.rip,
+                handler_rsp: frame as *const TrapFrame as u64,
+            };
+            // Never block in a double fault: skip the hook if its lock is busy.
+            let hook = DOUBLE_FAULT_HOOK.try_lock_for(1000).and_then(|g| *g);
+            if let Some(hook) = hook {
+                hook(&info);
+            }
+            panic!("double fault: rip={:#x} rsp={:#x}", frame.rip, frame.rsp);
+        }
+        v if v < 32 => {
+            let name = EXCEPTION_NAMES
+                .get(v as usize)
+                .copied()
+                .unwrap_or("unknown");
+            panic!(
+                "exception {v} ({name}): error={:#x} rip={:#x}",
+                frame.error_code, frame.rip
+            );
+        }
+        v if v == u64::from(TIMER_VECTOR) => {
+            crate::timer::on_tick();
+            crate::apic::end_of_interrupt();
+        }
+        v if v == u64::from(SPURIOUS_VECTOR) => {} // no EOI for spurious
+        v if v == u64::from(PIC_BASE + 7) || v == u64::from(PIC_BASE + 15) => {} // masked PIC spurious
+        _ => {
+            // Unexpected device interrupt: acknowledge so the APIC stays usable.
+            crate::apic::end_of_interrupt();
+        }
+    }
+}
+
+fn describe_page_fault(error: u64) -> &'static str {
+    match (error & 1 != 0, error & 2 != 0, error & 0x10 != 0) {
+        (false, _, true) => "not present, instruction fetch",
+        (false, true, _) => "not present, write",
+        (false, false, _) => "not present, read",
+        (true, _, true) => "protection, instruction fetch",
+        (true, true, _) => "protection, write",
+        (true, false, _) => "protection, read",
+    }
+}

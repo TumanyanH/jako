@@ -5,7 +5,13 @@
 
 Its one goal is to cut *perceived interactive latency*. While the machine is idle, Jako predicts what an application will do next. It then pre-computes or pre-fetches that work inside isolated copy-on-write sandboxes. When a prediction turns out right, the precomputed result is committed and the app gets its answer immediately. When it turns out wrong, the work is discarded and nothing reaches disk, the network, or any other external state.
 
-> **Status: pre-alpha.** Milestone M0 is done: the kernel boots under Limine in QEMU (BIOS and UEFI) and prints `Jako` over serial. Nothing else exists yet. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> **Status: pre-alpha.** Milestones M0 and M1 are done:
+> - the kernel boots under Limine in QEMU (BIOS and UEFI);
+> - it has a frame allocator and a kernel heap;
+> - it handles exceptions, with a double-fault IST and guard-paged stacks;
+> - it runs a calibrated 1 kHz APIC timer.
+>
+> There are no processes or apps yet. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 Jako is meant as a **base kernel** that others build distributions on, the way Linux relates to its distros. A user interface is out of scope for now, but the architecture is designed so it won't block one later.
 
@@ -35,7 +41,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
 
 ```
 kernel/   jako-kernel (bin), jako-hal (safe traits), jako-arch-x86_64 (the only unsafe crate)
-crates/   portable no_std crates, host-testable: abi, intent-graph, learner, analyzer,
+crates/   portable no_std crates, host-testable: abi, mm, intent-graph, learner, analyzer,
           speculation, recovery, wasm, intent-api
 tools/    jako-trace-harness: Linux eBPF (aya) tracer for validating the learner on real apps
 xtask/    build automation (cargo xtask ...)

@@ -58,6 +58,11 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Status:** Decided (2026-11-29, during M0).
 - **Decision:** In edition 2024, exporting `_start` needs `#[unsafe(no_mangle)]`, which `jako-kernel`'s `#![forbid(unsafe_code)]` rejects. `jako-arch-x86_64` therefore provides `entry_point!(kernel_main)`. The macro defines `_start`, runs the early boot (console, protocol checks) and calls the safe `fn(BootInfo) -> !`. This mirrors Asterinas's `#[ostd::main]`.
 
+### ADR-0009 — Portable `jako-mm` crate for memory-management algorithms
+- **Status:** Decided (2026-11-29, during M1).
+- **Decision:** Allocation algorithms are written in safe, `no_std` Rust over plain slices in `crates/jako-mm`. That covers the frame allocator now, and later COW refcounts and speculative quota pools. They are unit-tested on the host. `jako-arch-x86_64` supplies the backing memory (HHDM pointers) and the `GlobalAlloc` implementation, because those need `unsafe`.
+- **Why:** this keeps the unsafe frame layer small and makes the parts most likely to have logic bugs testable with `cargo test`.
+
 ---
 
 ## Open (each has a recommendation)
@@ -100,8 +105,8 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Recommendation:** `(user, app id)` now, with a reserved `label` field for later per-window or per-document domains once there is a UI.
 
 ### OPEN-11 — Physical frame allocator
-- **Recommendation:** a buddy allocator with per-frame metadata (refcount, owner pool).
-- **Alternative:** a bitmap allocator. It is simpler for M1, but its O(n) search makes it slow for large allocations.
+- **Current state (M1):** a next-fit bitmap allocator (`jako-mm::BitmapFrameAllocator`), which is simple and verified against a model.
+- **Recommendation:** move to a buddy allocator with per-frame metadata (refcount, owner pool) when M2 adds COW refcounts, or once contiguous allocations show up in profiles.
 
 ### OPEN-12 — Default confidence threshold and adaptation
 - **Recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.

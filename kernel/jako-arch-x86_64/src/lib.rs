@@ -5,11 +5,18 @@
 //! wrapped in a safe API before leaving the crate. See CONTRIBUTING.md.
 #![no_std]
 
+mod apic;
 pub mod boot;
 pub mod cpu;
-pub mod port;
+mod gdt;
+pub mod mm;
+mod pic;
+mod port;
 pub mod qemu;
 pub mod serial;
+pub mod sync;
+pub mod timer;
+pub mod trap;
 
 pub use boot::{BootInfo, Firmware};
 

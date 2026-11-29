@@ -17,11 +17,24 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
 
   A kernel panic makes QEMU exit with status 35, and the test fails.
 
-## M1 — Memory, heap, interrupts, timer
-- Physical frame allocator from the Limine memory map; kernel page tables (HHDM); a slab heap backing `alloc`.
-- GDT/TSS (with an IST for double faults), IDT, exception handlers, LAPIC and IOAPIC.
-- TSC calibration and a LAPIC timer tick.
-- An in-kernel test runner reports over serial.
+## M1 — Memory, heap, interrupts, timer ✅ (2026-11-29)
+- **Memory:**
+  - a physical frame allocator from the Limine memory map. The bitmap algorithm lives in the portable `jako-mm` crate and is host-tested against a model;
+  - 4 KiB mapping in the kernel page tables (extending Limine's tables; own address spaces come in M2), with NX enabled;
+  - a size-class slab heap backing `alloc`;
+  - fault-safe memory probes (an exception-fixup mechanism);
+  - kernel stacks with guard pages.
+- **CPU and interrupts:**
+  - GDT/TSS with an IST stack for double faults;
+  - an IDT with 256 assembly stubs;
+  - exception handlers (unhandled ones panic with details);
+  - the legacy PIC remapped and masked;
+  - the LAPIC (xAPIC MMIO).
+- **Time:** TSC calibration against PIT channel 2, and a periodic LAPIC timer calibrated against the TSC.
+- An in-kernel test runner reports over serial (feature `test-boot`).
+- **Deferred:**
+  - the IOAPIC and the ACPI tables (MADT) it needs, to M3, where the first device interrupt needs them;
+  - TSC-deadline timer mode, to M2 (the scheduler).
 - **Done when:** in-kernel tests pass. They cover:
   - (a) `Vec` and `Box` allocation and freeing, with heap stats back at baseline;
   - (b) a deliberate `int3` is caught and execution resumes;
