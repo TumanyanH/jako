@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# eBPF programs need nightly (`-Z build-std` for bpfel-unknown-none), ADR-0007.
+[toolchain]
+channel = "nightly"
+components = ["rust-src"]

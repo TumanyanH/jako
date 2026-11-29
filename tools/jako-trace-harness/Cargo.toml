@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 [package]
 name = "jako-trace-harness"
-description = "Linux host prototype harness: eBPF (aya) syscall tracing that feeds jako-learner with real-app traces."
+description = "Linux host prototype harness: records real-app syscall traces (eBPF via aya, or unprivileged ptrace) into jako-learner fixtures, and evaluates the learner on them."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jako-intent-graph = { path = "../../crates/jako-intent-graph" }
+jako-learner = { path = "../../crates/jako-learner" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["ptrace", "process", "signal"] }
+aya = { version = "0.16", default-features = false }
 
 [lints]
 workspace = true

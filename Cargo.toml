@@ -24,6 +24,8 @@ members = [
     "apps/spin",
     "xtask",
 ]
+# Built with nightly for bpfel-unknown-none by `cargo xtask trace-ebpf` (ADR-0007).
+exclude = ["tools/jako-trace-harness/ebpf"]
 # Plain `cargo build` / `cargo test` on the host builds only the portable crates
 # and xtask. Bare-metal crates are built by `cargo xtask build` with
 # `--target x86_64-unknown-none`; the Linux-only harness is built explicitly.

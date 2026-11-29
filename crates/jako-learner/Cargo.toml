@@ -10,6 +10,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jako-intent-graph = { path = "../jako-intent-graph" }
 
 [lints]
 workspace = true

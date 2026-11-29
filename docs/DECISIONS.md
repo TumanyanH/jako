@@ -97,6 +97,41 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - `jako-rt` and the example apps are `MIT OR Apache-2.0`, because native and WASM applications may embed or copy them. `jako-wasmrt` is `GPL-2.0-only`.
   - User programs use the `x86_64-unknown-none` target without the kernel's linker script. Its default kernel code model also works for code linked below 2 GiB, and it has to match the prebuilt `core`/`alloc` for LTO.
 
+### ADR-0016 — Intent-graph persistence format (closes OPEN-05)
+- **Status:** Decided (2026-11-29, during M4).
+- **Decision:** a custom little-endian binary format in `jako-intent-graph::codec`:
+  - a 16-byte header: magic `JKIG`, version, reserved flags, payload length, CRC-32;
+  - then counted tables of nodes, roots, first-order edges and second-order edges.
+- **Decoding rules:**
+  - Every count is checked against `Limits`, and against the bytes actually present, **before** anything is reserved. A hostile file therefore cannot make the decoder allocate more than its own size.
+  - The decoded graph must be canonical: sorted, no duplicates, no zero weights, no dangling ids.
+  - A node's class may not be cheaper than its kind's default class. A persisted graph can never make an effectful operation look speculable (ARCHITECTURE §7).
+- **Tests:** round trips, every truncation and every single-bit flip rejected, and 20k random mutations with the CRC re-stamped, without a panic.
+- **Alternatives:**
+  - `postcard`/serde: an extra dependency, and its allocations are bounded only by the input length;
+  - CBOR: self-describing, but larger, and still needs the same validation.
+
+### ADR-0017 — Learner data structures: integer weights, inline successor rows, caps at event boundaries
+- **Status:** Decided (2026-11-29, during M4).
+- **Decision:**
+  - **Weights:** integer fixed point (`INC = 16` per observation). Decay multiplies by `7/8` every 32 episodes, and entries that reach 0 are dropped. There are no floats, so results are bit-exact and reproducible. That lets the accuracy baseline be an exact gate.
+  - **Rows:** every context row holds at most 8 successors inline (Space-Saving replacement, Metwally et al. 2005), so a row never allocates.
+  - **Tables:** sorted `Vec`s. They grow by at most a quarter of their capacity at a time, through `try_reserve_exact`.
+  - **Memory caps:** a model's size is the sum of its vectors' capacities, an O(1) computation. After every event the per-app cap (1 MiB) and then the global cap (8 MiB) are enforced. A model is pruned to 7/8 of its cap by halving decay, dropping directory statistics, and garbage-collecting unreferenced templates. If that fails, the model is cleared. Under the global cap, the least recently used app is evicted first.
+  - **Extension class:** applies to a `(directory, extension)` with more than 64 distinct names. The threshold was 8 at first. On the corpus, 8 folded a 60-note collection into `notes/<*>.md` and cut concrete top-3 hits on user data to 12% (shell) and 55–59% (make, nvim). At 64 they are 73–87% (`docs/results/M4.md`).
+- **Alternatives:**
+  - `BTreeMap`s: infallible allocation, and per-node overhead that can't be accounted for;
+  - `f32` weights: non-reproducible across targets, and they need soft-float in the kernel.
+
+### ADR-0018 — Unprivileged ptrace backend, trigger markers, and a scripted corpus
+- **Status:** Decided (2026-11-29, during M4).
+- **Context:** the eBPF backend (ADR-0005) needs root or `CAP_BPF` + `CAP_PERFMON`. Fixtures must be reproducible by any contributor and must not contain personal data.
+- **Decision:**
+  - **Second backend:** `jako-trace-harness` gets an unprivileged `ptrace` backend. It traces its own child, which the default Yama `ptrace_scope = 1` allows. It works without `unsafe`: the child stops itself (`kill -STOP $$; exec "$@"`) and is then `PTRACE_SEIZE`d. Both backends feed the same `linux::Tracker` (fd tables, cwd, path resolution), so the fixture output is identical.
+  - **Input triggers:** a traced program marks an input event with `stat("/jako-trigger/input/<code>")`. Linux has no notion of Jako triggers, and this needs no harness-specific API in the app.
+  - **The committed corpus** consists of **scripted sessions of real programs** on a synthetic, seeded workspace with its own `$HOME`, recorded by `corpus/record.py`. It is not organic user activity, so the absolute accuracy numbers are optimistic for real use. That limit is stated in `docs/results/M4.md`.
+  - **Unsafe code:** the eBPF kernel-side crate (`tools/jako-trace-harness/ebpf`) is the harness's only `unsafe` code. It runs under the kernel's BPF verifier and is nightly-only (ADR-0007). It is excluded from the workspace and built by `cargo xtask trace-ebpf`.
+
 ---
 
 ## Open (each has a recommendation)
@@ -120,10 +155,8 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Recommendation:** **online, in the kernel**, which keeps hot-path updates and predictions cheap and bounded. Persistence goes through a per-user store service.
 - **Alternative:** fully user-space, which means an IPC round trip on every prediction.
 
-### OPEN-05 — Trace and graph persistence format
-- **Recommendation:** a versioned, length-prefixed binary format with a checksum, defined in `jako-intent-graph`, which can be decoded with bounded allocations.
-- **Alternatives:** `postcard` (serde), CBOR.
-
+### OPEN-05 — Trace and graph persistence format → decided in ADR-0016
+- **Original recommendation:** a versioned, length-prefixed binary format with a checksum, defined in `jako-intent-graph`, which can be decoded with bounded allocations.
 
 ### OPEN-07 — Default speculative memory cap
 - **Recommendation:** **32 MB** default, configurable between 16 and 64 MB, with per-domain quotas of 50% of the cap. These numbers are to be tuned in M7.

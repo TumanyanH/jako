@@ -95,8 +95,8 @@ flowchart TB
 | `jako-core` | lib | yes | Scheduler policy (classes, run queues) and capability handle tables (ADR-0010). |
 | `jako-fs` | lib | yes | Read-only filesystem: ustar reader/writer, inode tree with version counters, capability-scoped lookup (ADR-0014). |
 | `jako-mm` | lib | yes | Memory-management algorithms: frame allocator now; COW refcounts and speculative quota pools later (ADR-0009). |
-| `jako-intent-graph` | lib | yes | Graph types and serialization. |
-| `jako-learner` | lib | yes | Trace processing and predictors. |
+| `jako-intent-graph` | lib | yes | Intent-graph types (template nodes, roots, first- and second-order edges) and a bounded, checksummed binary encoding (ADR-0016). |
+| `jako-learner` | lib | yes | Path templating, episodes, counter and Markov predictors with decay and memory caps, the trace fixture format, and prequential evaluation (ADR-0017). |
 | `jako-analyzer` | lib | yes | Static WASM analysis. Also builds for wasm32. |
 | `jako-speculation` | lib | yes | Branch engine behind a `SnapshotProvider` trait, mocked on the host. |
 | `jako-recovery` | lib | yes | Errors, state machines, journals, fallible arenas. |
@@ -105,7 +105,7 @@ flowchart TB
 | `user/jako-rt` | user lib | ring 3 | User-space syscalls, entry point, heap, panic handler. The only user-space `unsafe` code. `MIT OR Apache-2.0` (ADR-0015). |
 | `user/jako-wasmrt` | user bin | ring 3 | `/sbin/wasmrt`: runs WASI modules on `jako-wasm`. |
 | `apps/*` | wasm32-wasip1 | — | Example apps (`hello`, `cat`, `spin`), ordinary Rust `std` programs. `MIT OR Apache-2.0`. |
-| `jako-trace-harness` | host bin | Linux only | eBPF tracer via `aya`. Validates the learner on real apps (ADR-0005). |
+| `jako-trace-harness` | host bin | Linux only | Records real-app syscall traces (eBPF via `aya`, or unprivileged ptrace) into learner fixtures and evaluates the learner on them (ADR-0005, ADR-0018). Its nightly-only eBPF programs live in `ebpf/`. |
 | `xtask` | host bin | — | Build, ISO, QEMU, and checks. |
 
 Changes from the initial proposal:
@@ -115,7 +115,7 @@ Changes from the initial proposal:
 - **Added `jako-mm`** (in M1), so allocation algorithms are host-testable safe code (ADR-0009).
 - **Added `jako-core`** (in M2), for the scheduler policy and capability tables (ADR-0010).
 - **Added `jako-fs`, `user/jako-rt`, `user/jako-wasmrt` and `apps/`** (in M3), for the initramfs, the ring-3 WASM runtime and the example apps (ADR-0014, ADR-0015).
-- **Added `jako-trace-harness`.**
+- **Added `jako-trace-harness`.** In M4 it got a ptrace backend next to eBPF, and a scripted corpus recorder (ADR-0018).
 - **No separate sandbox crate.** COW sandboxes are a kernel VM feature exposed to `jako-speculation` through a trait, which keeps the engine host-testable.
 
 ## 4. End-to-end data flow
@@ -342,11 +342,12 @@ The analyzer runs as a **user-space WASM service**. `jako-analyzer` is `no_std` 
 - **Episodes:** traces are split at trigger events and at idle gaps longer than a threshold.
 - **Predictors** (all bounded):
   - per-trigger frequency counters;
-  - first- and second-order Markov chains over syscall templates;
-  - a DAG merge of frequent episodes, with edge probabilities and decay.
+  - first- and second-order Markov chains over syscall templates, with backoff to lower orders and to overall frequency (M4, ADR-0017);
+  - a DAG merge of frequent episodes, with edge probabilities and decay (not yet implemented).
 - **Memory:** a few KB to a few MB per app, with a global cap. Least-recently-useful apps are evicted first.
 - **Where it runs:** online, in the kernel (cheap updates and predictions on the hot path), persisted through the per-user store service.
-- **Feedback:** every commit and abort is fed back, so a predictor's confidence is calibrated on observed hit rate rather than raw frequency.
+- **Feedback:** every commit and abort is fed back, so a predictor's confidence is calibrated on observed hit rate rather than raw frequency (M6; `Learner::step` already reports where each actual operation ranked).
+- **Measured (M4, host, scripted sessions of 4 real programs):** top-3 next-operation accuracy is 90.6–96.9% overall and 74.4–88.3% on user-data paths, with models of 70–380 KB per app. Order matters: with operations shuffled within each session, top-3 falls to about 5%. See `docs/results/M4.md`.
 
 ## 12. Risks and open questions
 

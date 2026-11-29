@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Kernel-side eBPF programs for jako-trace-harness. Built with nightly
+# (ADR-0007) by `cargo xtask trace-ebpf`; not a member of the main workspace.
+[package]
+name = "jako-trace-ebpf"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"
+
+[[bin]]
+name = "jako-trace-ebpf"
+path = "src/main.rs"
+
+[profile.release]
+debug = 2
+panic = "abort"
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[workspace]

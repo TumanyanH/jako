@@ -97,15 +97,38 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - syscalls refuse handles without the right, and kernel or unmapped pointers (checked to fail when the rights check is removed);
   - the ELF loader rejects garbage.
 
-## M4 — Learner and intent graph (host-testable)
-- `jako-intent-graph`: graph types, bounded serialization.
-- `jako-learner`: path templating, episode segmentation, counters, first- and second-order Markov chains, decay, and memory caps.
-- `tools/jako-trace-harness` (Linux, aya eBPF) records real-app syscall traces into the learner's fixture format. Fixtures are stored with home-directory paths scrubbed.
+## M4 — Learner and intent graph (host-testable) ✅ (2026-11-29)
+- **`jako-intent-graph`:**
+  - operation-template nodes with a class and a frequency weight;
+  - per-trigger roots, and first- and second-order edges with integer weights;
+  - a versioned, length-prefixed, CRC-32-checked binary encoding with decode limits checked before any allocation (ADR-0016, closes OPEN-05).
+  - A decoded graph can never make an operation cheaper than its kind allows.
+- **`jako-learner`** (ADR-0017):
+  - path templating (user, UUID, hash, number, date, and an extension class for directories with more than 64 names per extension);
+  - episodes split at triggers and at 500 ms idle gaps, with runs of the same template collapsed;
+  - per-trigger counters, first- and second-order Markov chains with backoff, and a frequency fallback;
+  - integer decay;
+  - fallible allocation only, per-app and global memory caps with LRU app eviction, and graph export and import.
+- **`tools/jako-trace-harness`** (ADR-0005, ADR-0018):
+  - records real programs into the text fixture format (`jako-learner::fixture`), with `$HOME`, the login name and the host name scrubbed, and `check` re-verifies a fixture;
+  - two backends:
+    - **eBPF** (aya; the kernel side is `ebpf/`, built with nightly by `cargo xtask trace-ebpf`);
+    - unprivileged **ptrace**, which recorded the committed corpus;
+  - `eval` prints the accuracy tables.
+- **Corpus** (`crates/jako-learner/fixtures`, recorded by `tools/jako-trace-harness/corpus/record.py`):
+  - 4 real programs (nvim, sh with coreutils, make with gcc, git), 24 scripted sessions each, about 99k operations;
+  - the sessions run on a synthetic, seeded workspace with its own `$HOME`.
 - **Done when:**
-  - `cargo test -p jako-intent-graph -p jako-learner` passes on Linux;
-  - on the recorded fixture corpus (at least 3 real apps, for example an editor, a file manager and a build tool), top-3 next-operation accuracy is reported and stays at or above the M4 baseline recorded in `docs/results/`;
-  - learner memory stays at or below its configured cap under a 10× replay stress test;
-  - the harness builds and records one trace on a stock Linux kernel (manual step, documented).
+  - ✅ `cargo test -p jako-intent-graph -p jako-learner` passes on Linux.
+  - ✅ On the corpus, top-3 next-operation accuracy is reported in `docs/results/M4.md` and checked against `docs/results/M4-baseline.toml`.
+    - The baseline values are 90.6–96.9% overall, and 74.4–88.3% on user-data paths.
+    - The gate was checked to fail on a 1-basis-point regression.
+  - ✅ Learner memory stays at or below its caps at every event while the corpus is replayed 10× (about 990k events) with perturbed paths, with caps of 48 KiB per app and 128 KiB global.
+  - ✅ The harness builds, including the eBPF object, and records on a stock kernel (Linux 7.2) with both backends. The eBPF recording was the manual step, run as root on 2026-11-29: the verifier accepted the programs and `ls -la /etc` recorded 278 operations, against 280 with ptrace. The two missing operations are paths whose page was not yet resident at `sys_enter`; see `docs/results/M4.md`.
+- **Not done (later milestones):**
+  - the DAG merge of frequent episodes (ARCHITECTURE §11) and commit/abort feedback (M6);
+  - in-kernel trace rings (the learner is still a host library);
+  - persisting the extension-class counters (import starts them empty).
 
 ## M5 — Install-time analyzer with slice extraction
 - `jako-analyzer`:

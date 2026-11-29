@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# M4 learner baseline (ROADMAP M4): prequential accuracy, in basis points
+# (1/100 %), of jako-learner with Config::default() on the fixture corpus in
+# crates/jako-learner/fixtures. Checked by crates/jako-learner/tests/corpus.rs:
+# a change may raise these numbers but never lower them. Evaluation uses
+# integer arithmetic only, so results are exact and reproducible.
+#
+#   top1_bp           actual next operation ranked first
+#   top3_bp           actual next operation among the top 3
+#   top3_concrete_bp  top-3 hit on a template without placeholders (usable as a path)
+#   focus_top3_bp     top-3 accuracy on operations on user data (paths under /work/)
+#
+# Recorded 2026-11-29 (M4). Regenerate the values with
+#   JAKO_PRINT_BASELINE=1 cargo test -p jako-learner --test corpus -- --nocapture
+
+[git]
+top1_bp = 8379
+top3_bp = 9545
+top3_concrete_bp = 9059
+focus_top3_bp = 8819
+
+[make]
+top1_bp = 7846
+top3_bp = 9062
+top3_concrete_bp = 7544
+focus_top3_bp = 8564
+
+[nvim]
+top1_bp = 8468
+top3_bp = 9274
+top3_concrete_bp = 9219
+focus_top3_bp = 7441
+
+[shell]
+top1_bp = 8984
+top3_bp = 9691
+top3_concrete_bp = 9689
+focus_top3_bp = 8678

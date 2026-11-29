@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Build automation: cargo xtask build, iso, run, test-boot, test-host, spdx-check.
+//! Build automation: cargo xtask build, iso, run, test-boot, test-host, spdx-check, trace-ebpf.
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -40,7 +40,8 @@ commands:
   test-boot    headless boot test under BIOS and UEFI; pass = banner + success exit
   test-host    cargo test for the portable crates
   spdx-check   fail if a source file lacks an SPDX-License-Identifier header
-  ci           spdx-check, fmt, clippy (host + kernel), cargo-deny, test-host, test-boot
+  trace-ebpf   build the eBPF object for jako-trace-harness (nightly + bpf-linker)
+  ci           spdx-check, fmt, clippy (host + kernel + harness), cargo-deny, test-host, test-boot
 
 options:
   --release    build the kernel in release mode
@@ -93,6 +94,7 @@ fn main() -> ExitCode {
         "test-boot" => test_boot(&opts),
         "test-host" => test_host(),
         "spdx-check" => spdx::check(&root()),
+        "trace-ebpf" => build_trace_ebpf().map(|p| println!("ebpf object: {}", p.display())),
         "ci" => ci(&opts),
         "help" | "-h" | "--help" => {
             print!("{HELP}");
@@ -508,6 +510,32 @@ fn test_host() -> Result {
     run_cmd(cargo().arg("test").env("JAKO_WASM_APPS", dir))
 }
 
+/// Builds the harness's eBPF programs. This is the only nightly build in the
+/// tree (ADR-0007): `bpfel-unknown-none` needs `-Z build-std=core`, and
+/// rustc links it with `bpf-linker` (`cargo install bpf-linker`).
+fn build_trace_ebpf() -> Result<PathBuf> {
+    let dir = root().join("tools/jako-trace-harness/ebpf");
+    let target_dir = root().join("target");
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(&dir)
+        .args([
+            "+nightly",
+            "build",
+            "--release",
+            "-Z",
+            "build-std=core",
+            "--target",
+            "bpfel-unknown-none",
+        ])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        // The workspace's pinned toolchain must not leak into this build.
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO")
+        .env_remove("RUSTC");
+    run_cmd(&mut cmd)?;
+    Ok(target_dir.join("bpfel-unknown-none/release/jako-trace-ebpf"))
+}
+
 fn ci(opts: &Opts) -> Result {
     spdx::check(&root())?;
     run_cmd(cargo().args(["fmt", "--all", "--check"]))?;
@@ -561,8 +589,19 @@ fn ci(opts: &Opts) -> Result {
         apps.args(["-p", &format!("jako-app-{app}")]);
     }
     run_cmd(apps.args(["--", "-D", "warnings"]))?;
+    // The Linux trace harness is not a default member.
+    run_cmd(cargo().args([
+        "clippy",
+        "-p",
+        "jako-trace-harness",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]))?;
     run_cmd(cargo().args(["deny", "check", "licenses", "bans", "sources"]))?;
     test_host()?;
+    run_cmd(cargo().args(["test", "-p", "jako-trace-harness"]))?;
     test_boot(opts)
 }
 
