@@ -22,8 +22,16 @@ Every process starts with:
 |---|---|---|
 | 0 (`handles::CONSOLE`) | console | `WRITE` |
 | 1 (`handles::ROOT`) | root directory of the initramfs | `READ` |
+| 2 (`handles::TMP`) | root of the writable RAM filesystem mounted at `/tmp` (ADR-0028, ADR-0030) | `READ`, `WRITE` |
 
-Handles opened later carry at most `READ`, because the filesystem is read-only. Every syscall that takes a handle checks its rights first:
+The initramfs is read-only, and `/tmp` is writable. `/tmp` is reachable through `ROOT` as well, read-only: a path through the initramfs root's `tmp` continues in the tmpfs. `..` never leads out of the tmpfs, so `/tmp/..` gives `NotCapable`.
+
+Rights of handles opened later:
+- a file opened for writing (`WRITE`, `CREATE` or `TRUNCATE`) gets `READ` and `WRITE`;
+- a tmpfs directory inherits `WRITE` from the directory handle it was opened through;
+- everything else gets `READ`.
+
+Every syscall that takes a handle checks its rights first:
 - a missing handle gives `BadHandle`;
 - a handle without the required right gives `Perm`.
 
@@ -36,11 +44,11 @@ A directory handle grants **only its subtree**. A leading `/` in a path means th
 | 0 | `EXIT` | code | — | Never returns. |
 | 1 | `DEBUG_PROGRESS` | value | 0 | Test and debug aid. |
 | 2 | `YIELD` | — | 0 | |
-| 3 | `WRITE` | handle, ptr, len | bytes written | Needs `WRITE`. Console only for now; on files it fails with `ReadOnly`. |
+| 3 | `WRITE` | handle, ptr, len | bytes written | Needs `WRITE`. Writes the console, or a tmpfs file at the handle's offset (a gap is zero-filled). |
 | 4 | `READ` | handle, ptr, len | bytes read, 0 at end of file | Needs `READ`. On a directory it fails with `IsDir`. |
-| 5 | `OPEN` | dir, path_ptr, path_len, flags | handle | Needs `READ` on `dir`. Flags `WRITE`, `CREATE` or `TRUNCATE` give `ReadOnly`; `DIRECTORY` on a file gives `NotDir`. |
+| 5 | `OPEN` | dir, path_ptr, path_len, flags | handle | Needs `READ` on `dir`, plus `WRITE` for the flags `WRITE`, `CREATE` or `TRUNCATE` (otherwise `Perm`). Those flags give `ReadOnly` on the initramfs. `CREATE` with `DIRECTORY` creates a directory. `EXCLUSIVE` with `CREATE` gives `Exist` if the name exists. `DIRECTORY` on a file gives `NotDir`. |
 | 6 | `CLOSE` | handle | 0 | |
-| 7 | `STAT` | dir, path_ptr, path_len, out_ptr | 0 | Writes a `Stat` (32 bytes). |
+| 7 | `STAT` | dir, path_ptr, path_len, out_ptr | 0 | Writes a `Stat` (32 bytes). May be served from a committed speculative branch (level B, ADR-0030). The result is byte-identical either way. |
 | 8 | `FSTAT` | handle, out_ptr | 0 | Writes a `Stat`. Any right on the handle is enough. |
 | 9 | `READDIR` | dir, index, out_ptr, out_len | bytes written, 0 past the end | Writes a `DirEntryHeader` (16 bytes) followed by the name. A buffer that is too small gives `Range`. |
 | 10 | `CLOCK` | clock id | nanoseconds | 0 is monotonic and 1 is realtime. **Realtime currently equals monotonic** (time since boot), because Jako doesn't read the RTC yet. |
@@ -48,6 +56,8 @@ A directory handle grants **only its subtree**. A leading `/` in a path means th
 | 12 | `MAP_ANON` | len | address | Maps zeroed read/write pages. Successive calls return adjacent ranges. Limit: 256 MiB per process, beyond that `NoMem`. |
 | 13 | `SEEK` | handle, offset (i64), whence | new offset | `whence`: 0 = set, 1 = current, 2 = end. Files only. |
 | 14 | `ARGS` | ptr, len | full length | Copies the argument string (UTF-8, space-separated). |
+| 15 | `UNLINK` | dir, path_ptr, path_len | 0 | Needs `READ` and `WRITE` on `dir`. Removes a file or an empty directory (otherwise `NotEmpty`). The initramfs and the `/tmp` mount point give `ReadOnly`. |
+| 16 | `SLEEP` | nanoseconds | 0 | Blocks for at least that long, rounded up to the 1 ms tick. |
 
 ## Wire structures (little-endian)
 
@@ -59,7 +69,7 @@ A directory handle grants **only its subtree**. A leading `/` in a path means th
 | 1 | 7 bytes of padding |
 | 8 | `ino` u64 |
 | 16 | `size` u64 |
-| 24 | `version` u64. The version counter (ARCHITECTURE §6); constant on the read-only initramfs. |
+| 24 | `version` u64. The version counter (ARCHITECTURE §6); constant on the read-only initramfs. In the tmpfs it is the inode's metadata version, and the inode number has bit 63 set. |
 
 `DirEntryHeader` (16 bytes):
 
@@ -116,6 +126,9 @@ These are set by `/sbin/wasmrt`. Any other value is the module's own exit code.
 The module sees:
 - fd 0: empty stdin;
 - fds 1 and 2: the console;
-- fd 3: the root directory, pre-opened as `/`.
+- fd 3: the root directory, pre-opened as `/`;
+- fd 4: the writable `/tmp`, pre-opened as `/tmp` (WASI libc picks the longest matching pre-open).
+
+`poll_oneoff` supports clock subscriptions only (that is what `sleep` uses); an fd subscription gets an immediate `ENOTSUP` event.
 
 WASI functions Jako doesn't implement are linked as stubs returning `ENOSYS`. Imports from any module other than `wasi_snapshot_preview1` are rejected.

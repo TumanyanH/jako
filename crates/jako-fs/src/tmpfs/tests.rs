@@ -347,3 +347,29 @@ fn reads_with_valid_versions_are_repeatable() {
         "kept {kept}, invalidated {invalidated}"
     );
 }
+
+#[test]
+fn version_by_id_matches_version_and_survives_slot_reuse() {
+    let mut f = fs();
+    let a = f.create(Ino::ROOT, "a", FileKind::Regular).unwrap();
+    f.write(a, 0, &[1u8; PAGE + 1]).unwrap();
+    for o in [
+        Object::Meta(a),
+        Object::Size(a),
+        Object::Page(a, 0),
+        Object::Page(a, 1),
+        Object::Entries(Ino::ROOT),
+    ] {
+        assert_eq!(f.version_by_id(o.id()), f.version(o), "{o:?}");
+    }
+    assert_eq!(f.version_by_id(Object::Page(a, 2).id()), None);
+    let old = f.version(Object::Meta(a)).unwrap();
+    f.unlink(Ino::ROOT, "a").unwrap();
+    assert_eq!(f.version_by_id(Object::Meta(a).id()), None);
+    // A new inode in the same slot answers with its own, newer version.
+    let b = f.create(Ino::ROOT, "b", FileKind::Regular).unwrap();
+    assert_eq!(b.0 & 0xFFFF_FFFF, a.0 & 0xFFFF_FFFF);
+    let now = f.version_by_id(Object::Meta(a).id()).unwrap();
+    assert_ne!(now, old);
+    assert_eq!(Some(now), f.version(Object::Meta(b)));
+}

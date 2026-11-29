@@ -14,6 +14,7 @@ mod console;
 // Until M3 boots a first user program, only the boot tests spawn processes.
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod proc;
+mod spec;
 mod syscall;
 #[cfg(feature = "test-boot")]
 mod tests;
@@ -60,6 +61,11 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         Ok(nodes) => println!("jako: initramfs mounted ({nodes} inodes)"),
         Err(e) => println!("jako: no initramfs: {e:?}"),
     }
+    let spec_on = spec_enabled(arch::boot::cmdline());
+    if let Err(e) = spec::init(spec_on) {
+        panic!("speculation init failed: {e:?}");
+    }
+    println!("jako: speculation {}", if spec_on { "on" } else { "off" });
     let cpus = proc::start_cpus();
     print!("jako: {cpus} CPU(s) online");
     for cpu in 0..cpus {
@@ -80,6 +86,7 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         arch::cpu::enable_interrupts();
         println!("jako: scheduler running at {TICK_HZ} Hz");
         let (cmd, reason) = run_first_program();
+        print_spec_stats();
         if cmd.exit {
             let ok = reason == Some(proc::ExitReason::Exited(0));
             arch::qemu::exit(if ok {
@@ -95,11 +102,39 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     }
 }
 
+/// Whether the command line leaves speculation on: `spec=off` before `--`
+/// turns it off.
+fn spec_enabled(line: &str) -> bool {
+    !line
+        .split_whitespace()
+        .take_while(|w| *w != "--")
+        .any(|w| w == "spec=off")
+}
+
+/// One line of speculation counters, after the program ran.
+#[cfg(not(feature = "test-boot"))]
+fn print_spec_stats() {
+    if !spec::enabled() {
+        return;
+    }
+    let s = spec::stats();
+    println!(
+        "jako: speculation: {} traced, {} admitted, {} speculated, {} served, {} fell back ({} stale), {} aborted",
+        s.traced,
+        s.engine.admitted,
+        s.speculated,
+        s.served,
+        s.fell_back,
+        s.fell_back_stale,
+        s.engine.aborted
+    );
+}
+
 /// The first program when the command line names none.
 #[cfg(not(feature = "test-boot"))]
 const DEFAULT_PROGRAM: &str = "/bin/hello.wasm";
 
-/// The kernel command line: `[jako.exit] [--] [PROGRAM ARGS...]`.
+/// The kernel command line: `[jako.exit] [spec=on|off] [--] [PROGRAM ARGS...]`.
 ///
 /// - `PROGRAM` is a path in the initramfs. A `.wasm` module runs under
 ///   `/sbin/wasmrt`; anything else is loaded as a native ELF.
@@ -120,6 +155,7 @@ fn parse_cmdline(line: &str) -> Cmdline<'_> {
         let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
         match word {
             "jako.exit" => exit = true,
+            "spec=on" | "spec=off" => {}
             "--" => {
                 rest = tail.trim_start();
                 break;

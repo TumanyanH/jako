@@ -225,6 +225,23 @@ impl TmpFs {
         }
     }
 
+    /// The current version of the object with id `id` ([`Object::id`]), or
+    /// `None` if it does not exist. The id keeps only an inode's slot, so
+    /// this looks at whichever inode lives in that slot now. That is sound
+    /// for validation: versions are unique across the filesystem, so a new
+    /// inode in a reused slot never has an old object's version.
+    pub fn version_by_id(&self, id: u64) -> Option<u64> {
+        let s = usize::try_from((id >> 30) & 0xFFFF_FFFF).ok()?;
+        let ino = Ino((u64::from(*self.gens.get(s)?) << 32) | s as u64);
+        let object = match id >> 62 {
+            0 => Object::Meta(ino),
+            1 => Object::Entries(ino),
+            2 => Object::Size(ino),
+            _ => Object::Page(ino, id & 0x3FFF_FFFF),
+        };
+        self.version(object)
+    }
+
     fn child(&self, dir: Ino, name: &str) -> Result<Option<Ino>, Errno> {
         match &self.node(dir)?.body {
             Body::Dir { children, .. } => Ok(children

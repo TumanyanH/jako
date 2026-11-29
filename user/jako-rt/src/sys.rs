@@ -85,6 +85,23 @@ pub fn close(h: Handle) -> Result<(), Errno> {
     call(sys::CLOSE, u64::from(h.0), 0, 0, 0).map(|_| ())
 }
 
+/// Remove the file or empty directory `path` relative to `dir`.
+pub fn unlink(dir: Handle, path: &str) -> Result<(), Errno> {
+    call(
+        sys::UNLINK,
+        u64::from(dir.0),
+        path.as_ptr() as u64,
+        path.len() as u64,
+        0,
+    )
+    .map(|_| ())
+}
+
+/// Block for at least `ns` nanoseconds.
+pub fn sleep(ns: u64) -> Result<(), Errno> {
+    call(sys::SLEEP, ns, 0, 0, 0).map(|_| ())
+}
+
 /// Metadata of `path` relative to `dir`.
 pub fn stat(dir: Handle, path: &str) -> Result<Stat, Errno> {
     let mut out = [0u8; Stat::SIZE];

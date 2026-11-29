@@ -18,7 +18,7 @@ const USER_TARGET: &str = "x86_64-unknown-none";
 const USER_RUSTFLAGS: &str = "-C relocation-model=static -C force-frame-pointers=yes";
 const WASM_TARGET: &str = "wasm32-wasip1";
 /// WASM apps built into the initramfs (`/bin/<name>.wasm`).
-const WASM_APPS: &[&str] = &["hello", "cat", "spin", "analyze"];
+const WASM_APPS: &[&str] = &["hello", "cat", "spin", "notes", "analyze"];
 const KERNEL_CRATE: &str = "jako-kernel";
 /// Limine major version this tree is tested with (OPEN-06).
 const LIMINE_MAJOR: &str = "12";
@@ -60,6 +60,7 @@ options:
   --tests      (run) boot the test-boot kernel (runs the in-kernel tests)
   --exit       (run) power off when the program ends; the exit status is the
                program's (0 only if it exited with 0)
+  --no-spec    (run) boot with speculation off (kernel `spec=off`)
 
 environment:
   JAKO_LIMINE_DIR  Limine binaries directory  (default: /usr/share/limine)
@@ -90,6 +91,8 @@ struct Opts {
     tests: bool,
     /// `run`: power off when the program ends.
     exit: bool,
+    /// `run`: speculation off.
+    no_spec: bool,
     /// `run`: the program and its arguments (after `--`).
     program: Vec<String>,
 }
@@ -100,6 +103,9 @@ impl Opts {
         let mut parts = Vec::new();
         if self.exit {
             parts.push(String::from("jako.exit"));
+        }
+        if self.no_spec {
+            parts.push(String::from("spec=off"));
         }
         if !self.program.is_empty() {
             parts.push(String::from("--"));
@@ -131,6 +137,7 @@ fn main() -> ExitCode {
             "--gdb" => opts.gdb = true,
             "--tests" => opts.tests = true,
             "--exit" => opts.exit = true,
+            "--no-spec" => opts.no_spec = true,
             "--" => opts.program = args.by_ref().collect(),
             a if a.starts_with("--smp=") => opts.smp = String::from(&a["--smp=".len()..]),
             a if a.starts_with("--mem=") => opts.mem = String::from(&a["--mem=".len()..]),

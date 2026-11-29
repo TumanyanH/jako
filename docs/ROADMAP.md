@@ -214,7 +214,19 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
     - Planted bugs (no read-set validation, no capability check, level A ignoring versions) make the tests fail.
     - `jako-recovery`: the branch state machine (full transition table) and a capped, fallible arena.
     - `jako-fs::tmpfs` (ADR-0028): a writable RAM filesystem versioned per metadata, directory entries, size and 4 KiB page. Its soundness property test re-runs every earlier read whose recorded versions are unchanged, after each of 20k random mutations, and gets identical results.
-  - (b) in-kernel, results committed for a scripted workload are byte-identical to the same workload with `spec=off`;
+  - ✅ (b) in-kernel, results committed for a scripted workload are byte-identical to the same workload with `spec=off` (ADR-0030).
+    - The workload is `/bin/notes.wasm`: 12 rounds of `stat` over a notes directory in `/tmp`, in a learnable order.
+      - Every 3rd round, `beta.md` grows right before its second `stat`, through a handle held open since setup.
+      - Every 4th round, `delta.md` is removed, and it is recreated the next round.
+      - Neither change opens or closes a handle, so only read-set validation can catch the stale branches.
+    - `m6_committed_results_match_spec_off` runs it with `spec=off` and then on, and compares the output byte for byte, on BIOS and UEFI with 1 and 4 CPUs.
+    - With speculation on:
+      - 79 of the 108 `stat`s are served from committed branches;
+      - 8 calls fall back, 6 of them because their branch's read-set went stale;
+      - a shadow check recomputes all 79 committed results and finds no difference;
+      - when the process is gone, no branch, quota frame or arena byte is left.
+    - A planted bug (the worker records no read-set) makes the test fail: the output shows `beta.md`'s old size.
+    - Covered so far: level B for `stat` by path. Reads by handle and level A come with the M7 workload.
   - (c) memory-pressure injection aborts every branch within 1 ms, and frame and arena accounting returns to baseline;
   - (d) on simulated battery, `spec_budget=0` produces zero speculative dispatches;
   - (e) a written threat-model review is merged.

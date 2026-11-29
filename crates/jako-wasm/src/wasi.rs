@@ -4,7 +4,9 @@
 //! The file-descriptor table maps WASI fds onto Jako handles:
 //! - fd 0: stdin (always empty);
 //! - fds 1 and 2: the console;
-//! - fd 3: the root directory, pre-opened as `/`.
+//! - fd 3: the root directory, pre-opened as `/` (read-only);
+//! - fd 4: the writable `/tmp`, pre-opened as `/tmp`. WASI libc picks the
+//!   longest matching pre-open, so `/tmp/...` paths go through it.
 //!
 //! Guest memory is accessed only through bounds-checked slices. A bad
 //! pointer yields `EFAULT`, never a host fault.
@@ -31,6 +33,7 @@ const EEXIST: u16 = 20;
 const ENOMEM: u16 = 48;
 const ENOSPC: u16 = 51;
 const ENOSYS: u16 = 52;
+const ENOTSUP: u16 = 58;
 const ENOTDIR: u16 = 54;
 const ENOTEMPTY: u16 = 55;
 const EPERM: u16 = 63;
@@ -79,6 +82,7 @@ fn filetype(kind: FileKind) -> u8 {
 // WASI `oflags` and `rights` bits used by `path_open`.
 const O_CREAT: u32 = 1 << 0;
 const O_DIRECTORY: u32 = 1 << 1;
+const O_EXCL: u32 = 1 << 2;
 const O_TRUNC: u32 = 1 << 3;
 const RIGHT_FD_WRITE: u64 = 1 << 6;
 /// All rights defined by preview 1; Jako enforces access with handle rights instead.
@@ -118,6 +122,11 @@ impl FdTable {
                 handle: Some(handles::ROOT),
                 kind: FileKind::Directory,
                 preopen: Some("/")
+            }),
+            Some(Fd {
+                handle: Some(handles::TMP),
+                kind: FileKind::Directory,
+                preopen: Some("/tmp")
             }),
         ])
     }
@@ -182,6 +191,13 @@ fn get_u32(mem: &[u8], ptr: i32) -> WasiResult<u32> {
     let mut a = [0u8; 4];
     a.copy_from_slice(b);
     Ok(u32::from_le_bytes(a))
+}
+
+fn get_u64(mem: &[u8], ptr: i32) -> WasiResult<u64> {
+    let b = bytes(mem, ptr, 8)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b);
+    Ok(u64::from_le_bytes(a))
 }
 
 fn put_u32(mem: &mut [u8], ptr: i32, v: u32) -> WasiResult<()> {
@@ -254,6 +270,10 @@ pub(crate) const IMPLEMENTED: &[&str] = &[
     "fd_readdir",
     "path_open",
     "path_filestat_get",
+    "path_unlink_file",
+    "path_remove_directory",
+    "path_create_directory",
+    "poll_oneoff",
     "clock_time_get",
     "clock_res_get",
     "random_get",
@@ -373,8 +393,12 @@ pub(crate) fn add_to_linker<P: Platform + 'static>(
         |mut c: Caller<'_, Host<P>>, fd: i32| -> i32 {
             let h = c.data_mut();
             let result = h.fds.remove(fd).and_then(|entry| match entry.handle {
-                // The console and root handles are shared by several fds: keep them open.
-                Some(handle) if handle != handles::CONSOLE && handle != handles::ROOT => {
+                // The initial handles are shared or pre-opened: keep them open.
+                Some(handle)
+                    if handle != handles::CONSOLE
+                        && handle != handles::ROOT
+                        && handle != handles::TMP =>
+                {
                     h.platform.close(handle).map_err(wasi_errno)
                 }
                 _ => Ok(()),
@@ -556,6 +580,9 @@ pub(crate) fn add_to_linker<P: Platform + 'static>(
                 if oflags & O_TRUNC != 0 {
                     flags |= open_flags::TRUNCATE;
                 }
+                if oflags & O_EXCL != 0 {
+                    flags |= open_flags::EXCLUSIVE;
+                }
                 if rights as u64 & RIGHT_FD_WRITE != 0 {
                     flags |= open_flags::WRITE;
                 }
@@ -600,6 +627,39 @@ pub(crate) fn add_to_linker<P: Platform + 'static>(
             })
         },
     )?;
+    for name in ["path_unlink_file", "path_remove_directory"] {
+        linker.func_wrap(
+            m,
+            name,
+            |mut c: Caller<'_, Host<P>>, dirfd: i32, path: i32, path_len: i32| -> i32 {
+                with_mem(&mut c, |mem, h| {
+                    let dir = handle_of(h.fds.get(dirfd)?)?;
+                    let path = guest_str(mem, path, path_len)?;
+                    h.platform.unlink(dir, &path).map_err(wasi_errno)
+                })
+            },
+        )?;
+    }
+    linker.func_wrap(
+        m,
+        "path_create_directory",
+        |mut c: Caller<'_, Host<P>>, dirfd: i32, path: i32, path_len: i32| -> i32 {
+            with_mem(&mut c, |mem, h| {
+                let dir = handle_of(h.fds.get(dirfd)?)?;
+                let path = guest_str(mem, path, path_len)?;
+                let flags = open_flags::CREATE | open_flags::EXCLUSIVE | open_flags::DIRECTORY;
+                let handle = h.platform.open(dir, &path, flags).map_err(wasi_errno)?;
+                h.platform.close(handle).map_err(wasi_errno)
+            })
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "poll_oneoff",
+        |mut c: Caller<'_, Host<P>>, subs: i32, events: i32, n: i32, out: i32| -> i32 {
+            with_mem(&mut c, |mem, h| poll_oneoff(mem, h, subs, events, n, out))
+        },
+    )?;
     linker.func_wrap(
         m,
         "clock_time_get",
@@ -639,6 +699,91 @@ pub(crate) fn add_to_linker<P: Platform + 'static>(
     )?;
     linker.func_wrap(m, "sched_yield", |_c: Caller<'_, Host<P>>| -> i32 { 0 })?;
     Ok(())
+}
+
+/// `poll_oneoff` for clock subscriptions (what `sleep` uses). It sleeps
+/// until the earliest clock subscription fires and reports every clock that
+/// has fired by then. Fd subscriptions are not supported: each gets an
+/// immediate event with `ENOTSUP`, and the call does not sleep.
+///
+/// Layouts (preview 1): a subscription is 48 bytes (`userdata` u64, tag u8 at
+/// 8, then for clocks: id u32 at 16, timeout u64 at 24, precision u64 at 32,
+/// flags u16 at 40, bit 0 = absolute); an event is 32 bytes (`userdata` u64,
+/// error u16 at 8, type u8 at 10).
+fn poll_oneoff<P: Platform>(
+    mem: &mut [u8],
+    h: &mut Host<P>,
+    subs: i32,
+    events: i32,
+    n: i32,
+    out: i32,
+) -> WasiResult<()> {
+    const SUB: i32 = 48;
+    const EVENT: i32 = 32;
+    const TAG_CLOCK: u8 = 0;
+    let n = u32::try_from(n).map_err(|_| EINVAL)?;
+    if n == 0 {
+        return Err(EINVAL);
+    }
+    // (userdata, tag, Some(relative timeout) for clocks)
+    let mut list: Vec<(u64, u8, Option<u64>)> = Vec::new();
+    list.try_reserve(n as usize).map_err(|_| ENOMEM)?;
+    for i in 0..n as i32 {
+        let at = subs.wrapping_add(i.wrapping_mul(SUB));
+        let userdata = get_u64(mem, at)?;
+        let tag = *bytes(mem, at.wrapping_add(8), 1)?.first().ok_or(EFAULT)?;
+        let timeout = if tag == TAG_CLOCK {
+            let id = get_u32(mem, at.wrapping_add(16))?;
+            let timeout = get_u64(mem, at.wrapping_add(24))?;
+            let flags = get_u32(mem, at.wrapping_add(40))? & 0xFFFF;
+            let rel = if flags & 1 != 0 {
+                let clock = if id == 0 {
+                    ClockId::Realtime
+                } else {
+                    ClockId::Monotonic
+                };
+                timeout.saturating_sub(h.platform.clock_ns(clock).map_err(wasi_errno)?)
+            } else {
+                timeout
+            };
+            Some(rel)
+        } else {
+            None
+        };
+        list.push((userdata, tag, timeout));
+    }
+    let has_fd = list.iter().any(|s| s.2.is_none());
+    let wait = list.iter().filter_map(|s| s.2).min();
+    let fired = match (has_fd, wait) {
+        (false, Some(ns)) => {
+            if ns > 0 {
+                h.platform.sleep_ns(ns).map_err(wasi_errno)?;
+            }
+            ns
+        }
+        _ => 0,
+    };
+    let mut count: i32 = 0;
+    for (userdata, tag, timeout) in list {
+        let error = match timeout {
+            Some(t) if t <= fired && !has_fd => ESUCCESS,
+            Some(_) => continue,
+            None => ENOTSUP,
+        };
+        let mut e = [0u8; EVENT as usize];
+        if let Some(x) = e.get_mut(0..8) {
+            x.copy_from_slice(&userdata.to_le_bytes());
+        }
+        if let Some(x) = e.get_mut(8..10) {
+            x.copy_from_slice(&error.to_le_bytes());
+        }
+        if let Some(x) = e.get_mut(10) {
+            *x = tag;
+        }
+        put(mem, events.wrapping_add(count.wrapping_mul(EVENT)), &e)?;
+        count += 1;
+    }
+    put_u32(mem, out, count as u32)
 }
 
 /// WASI `filestat`: dev, ino, filetype (+7 padding), nlink, size, atim, mtim, ctim.

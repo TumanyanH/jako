@@ -25,7 +25,10 @@ jako-arch-x86_64 = { path = "../jako-arch-x86_64" }
 jako-abi = { path = "../../crates/jako-abi" }
 jako-core = { path = "../../crates/jako-core" }
 jako-fs = { path = "../../crates/jako-fs" }
+jako-intent-graph = { path = "../../crates/jako-intent-graph" }
+jako-learner = { path = "../../crates/jako-learner" }
 jako-mm = { path = "../../crates/jako-mm" }
+jako-speculation = { path = "../../crates/jako-speculation" }
 
 [lints]
 workspace = true

@@ -104,6 +104,14 @@ const TESTS: &[Test] = &[
         "m5b_core_scheduling_keeps_domains_apart",
         core_scheduling_keeps_domains_apart,
     ),
+    (
+        "m6_tmp_mount_resolves_and_writes",
+        tmp_mount_resolves_and_writes,
+    ),
+    (
+        "m6_committed_results_match_spec_off",
+        committed_results_match_spec_off,
+    ),
 ];
 
 /// Run all tests, then the stack-overflow test, which ends the boot.
@@ -954,6 +962,146 @@ fn core_scheduling_keeps_domains_apart() -> TestResult {
     ensure!(
         evictions >= 50,
         "speculation was evicted only {evictions} times in 100 wake-ups"
+    );
+    Ok(())
+}
+
+// ---- M6 ------------------------------------------------------------------
+
+fn tmp_mount_resolves_and_writes() -> TestResult {
+    use crate::vfs::Node;
+    use jako_abi::{Errno, FileKind, open_flags};
+    vfs::reset_tmp();
+    let create = open_flags::CREATE | open_flags::WRITE;
+    let f = vfs::open(Node::ROOT, "/tmp/x.txt", create).map_err(|e| alloc::format!("{e:?}"))?;
+    ensure!(matches!(f, Node::Tmp(_)), "created {f:?} outside the tmpfs");
+    ensure!(
+        vfs::write(f, 0, b"hello") == Ok(5),
+        "write to a tmpfs file failed"
+    );
+    let st =
+        vfs::stat_path(Node::ROOT, "tmp/./x.txt", &mut ()).map_err(|e| alloc::format!("{e:?}"))?;
+    ensure!(
+        st.size == 5 && st.kind == FileKind::Regular && st.ino & vfs::TMP_INO_BIT != 0,
+        "stat through the mount: {st:?}"
+    );
+    // The same file from the tmpfs root, and the mount point itself.
+    let root = Node::Tmp(jako_fs::Ino::ROOT);
+    ensure!(
+        vfs::resolve(root, "x.txt", &mut ()) == Ok(f),
+        "lookup from the tmpfs root differs"
+    );
+    ensure!(
+        vfs::resolve(Node::ROOT, "tmp", &mut ()) == Ok(root),
+        "/tmp is not the tmpfs root"
+    );
+    // The initramfs stays read-only; `..` never leaves the tmpfs.
+    let checks: [(&str, Result<(), Errno>); 4] = [
+        (
+            "create in /etc",
+            vfs::open(Node::ROOT, "etc/new", create).map(|_| ()),
+        ),
+        (
+            "truncate /etc/motd",
+            vfs::open(Node::ROOT, "etc/motd", open_flags::TRUNCATE).map(|_| ()),
+        ),
+        ("unlink /tmp", vfs::unlink(Node::ROOT, "tmp")),
+        (
+            "/tmp/..",
+            vfs::resolve(Node::ROOT, "tmp/../etc", &mut ()).map(|_| ()),
+        ),
+    ];
+    for ((what, got), want) in checks.into_iter().zip([
+        Errno::ReadOnly,
+        Errno::ReadOnly,
+        Errno::ReadOnly,
+        Errno::NotCapable,
+    ]) {
+        ensure!(got == Err(want), "{what}: {got:?}, expected {want:?}");
+    }
+    ensure!(
+        vfs::open(Node::ROOT, "tmp/x.txt", create | open_flags::EXCLUSIVE) == Err(Errno::Exist),
+        "exclusive create of an existing file"
+    );
+    ensure!(
+        vfs::unlink(Node::ROOT, "tmp/x.txt").is_ok()
+            && vfs::stat_path(Node::ROOT, "tmp/x.txt", &mut ()) == Err(Errno::NoEnt),
+        "unlink"
+    );
+    vfs::reset_tmp();
+    Ok(())
+}
+
+/// M6 (b): a scripted workload (`/bin/notes.wasm`: stats in a learnable
+/// order, with writes and removals in between) prints byte-identical output
+/// with speculation off and on. With it on:
+/// - results are actually served from committed branches;
+/// - writes make some parked branches stale, read-set validation catches
+///   them, and those calls fall back;
+/// - the shadow check finds every committed result equal to a fresh one;
+/// - once the process is gone, no branch, quota or arena byte is left.
+fn committed_results_match_spec_off() -> TestResult {
+    use crate::spec;
+    const ARGS: &str = "/bin/notes.wasm 12 2";
+    let run = |on: bool| -> Result<Vec<u8>, String> {
+        vfs::reset_tmp();
+        spec::set_enabled(on);
+        spec::reset();
+        spec::set_shadow(on);
+        let r = run_wasm(ARGS)?;
+        ensure!(
+            r.exit == ExitReason::Exited(0),
+            "notes (spec {on}) ended with {:?}: {:?}",
+            r.exit,
+            String::from_utf8_lossy(&r.output)
+        );
+        Ok(r.output)
+    };
+    let off = run(false)?;
+    let on = run(true);
+    let s = spec::stats();
+    spec::set_shadow(false);
+    spec::set_enabled(true);
+    vfs::reset_tmp();
+    let on = on?;
+    print!(
+        "({} bytes; {} traced, {} speculated, {} served, {} fell back ({} stale), {} shadow-checked) ",
+        on.len(),
+        s.traced,
+        s.speculated,
+        s.served,
+        s.fell_back,
+        s.fell_back_stale,
+        s.shadow_checked
+    );
+    ensure!(
+        on == off,
+        "output differs:\n--- spec=off\n{}\n--- spec=on\n{}",
+        String::from_utf8_lossy(&off),
+        String::from_utf8_lossy(&on)
+    );
+    ensure!(
+        s.served >= 20,
+        "only {} results served from speculation",
+        s.served
+    );
+    ensure!(
+        s.fell_back_stale > 0,
+        "no parked branch went stale ({} fell back for other reasons)",
+        s.fell_back
+    );
+    ensure!(
+        s.shadow_mismatches == 0 && s.shadow_checked == s.served,
+        "{} of {} committed results differ from a fresh computation",
+        s.shadow_mismatches,
+        s.shadow_checked
+    );
+    ensure!(
+        s.live_branches == 0 && s.quota_frames == 0 && s.arena_bytes == 0,
+        "left behind: {} branches, {} quota frames, {} arena bytes",
+        s.live_branches,
+        s.quota_frames,
+        s.arena_bytes
     );
     Ok(())
 }

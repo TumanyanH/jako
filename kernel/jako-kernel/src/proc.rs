@@ -42,6 +42,8 @@ use jako_core::sched::{Class, Stats};
 use jako_core::smp::{SmpScheduler, SmpStats};
 use jako_fs::Ino;
 
+use crate::vfs::Node;
+
 /// Where raw (non-ELF) test programs are loaded.
 pub const CODE_BASE: u64 = 0x40_0000;
 /// Top of the user stack.
@@ -66,13 +68,14 @@ const MAX_CAPTURE: usize = 64 * 1024;
 pub enum KernelObject {
     /// The console (write-only).
     Console,
-    /// A directory of the initramfs; grants lookups beneath it.
-    Dir(Ino),
-    /// An open regular file and its read offset.
+    /// A directory; grants lookups beneath it (and, with `WRITE`,
+    /// creating and removing names beneath it).
+    Dir(Node),
+    /// An open regular file and its offset.
     File {
         /// The file.
-        ino: Ino,
-        /// Next byte to read.
+        node: Node,
+        /// Next byte to read or write.
         offset: u64,
     },
 }
@@ -113,6 +116,9 @@ pub struct Process {
     pub heap_next: u64,
     /// Trust domain (ARCHITECTURE §8): one per process for now.
     pub domain: u32,
+    /// The app identity the learner keys on: FNV-1a of the program name
+    /// (the first argument that is not an option, e.g. the `.wasm` path).
+    pub app: u64,
 }
 
 struct Sleeper {
@@ -128,6 +134,10 @@ struct State {
     sched: SmpScheduler<ThreadId, u32>,
     procs: BTreeMap<ThreadId, Process>,
     sleepers: Vec<Sleeper>,
+    /// Kernel threads blocked in [`block_current`].
+    blocked: Vec<ThreadId>,
+    /// Wake-ups that arrived before their thread blocked.
+    wake_pending: Vec<ThreadId>,
     ticks: u64,
     /// Dispatches after which a non-evicting CPU ran speculative work next
     /// to a sibling running another domain (must stay 0).
@@ -258,6 +268,8 @@ pub fn init() -> Result<(), TaskError> {
         sched,
         procs: BTreeMap::new(),
         sleepers: Vec::new(),
+        blocked: Vec::new(),
+        wake_pending: Vec::new(),
         ticks: 0,
         core_violations: 0,
     });
@@ -425,12 +437,24 @@ fn start(
         .insert(KernelObject::Console, Rights::WRITE)
         .map_err(|_| SpawnError::Handles)?;
     let root = table
-        .insert(KernelObject::Dir(Ino::ROOT), Rights::READ)
+        .insert(KernelObject::Dir(Node::ROOT), Rights::READ)
         .map_err(|_| SpawnError::Handles)?;
-    if (console, root) != (handles::CONSOLE, handles::ROOT) {
+    let tmp = table
+        .insert(
+            KernelObject::Dir(Node::Tmp(Ino::ROOT)),
+            Rights::READ.with(Rights::WRITE),
+        )
+        .map_err(|_| SpawnError::Handles)?;
+    if (console, root, tmp) != (handles::CONSOLE, handles::ROOT, handles::TMP) {
         return Err(SpawnError::Handles);
     }
     let thread = arch::task::spawn_user(&space, entry, rsp, regs).map_err(SpawnError::Task)?;
+    let app = jako_intent_graph::fnv1a64(
+        args.split_whitespace()
+            .find(|w| !w.starts_with("--"))
+            .unwrap_or("")
+            .as_bytes(),
+    );
     let process = Process {
         space,
         args,
@@ -443,6 +467,7 @@ fn start(
         last_error: None,
         heap_next: HEAP_BASE,
         domain: thread.0 + 1,
+        app,
     };
     let dom = process.domain;
     arch::cpu::without_interrupts(|| {
@@ -532,6 +557,62 @@ pub fn sleep_ticks(n: u64) {
     });
 }
 
+/// Create a kernel thread running `f`. It starts blocked: it first runs
+/// after [`wake`].
+pub fn spawn_blocked_kernel_thread(f: fn() -> !) -> Result<ThreadId, TaskError> {
+    arch::cpu::without_interrupts(|| {
+        let id = arch::task::spawn_kernel(f)?;
+        with_state(|st| st.blocked.push(id));
+        Ok(id)
+    })
+}
+
+/// Block the calling kernel thread until [`wake`]. Returns at once if a
+/// wake-up arrived since the thread last blocked.
+pub fn block_current() {
+    arch::cpu::without_interrupts(|| {
+        let cpu = arch::smp::cpu_index();
+        let me = arch::task::current();
+        let d = with_state(|st| {
+            if let Some(i) = st.wake_pending.iter().position(|&t| t == me) {
+                st.wake_pending.swap_remove(i);
+                return None;
+            }
+            st.blocked.push(me);
+            Some(st.dispatch(cpu, false))
+        })
+        .flatten();
+        if let Some(d) = d {
+            run(d);
+        }
+    });
+}
+
+/// Make the blocked kernel thread `id` runnable in `class` and trust domain
+/// `dom`, preferably on an idle CPU. If it is not blocked yet, its next
+/// [`block_current`] returns at once.
+pub fn wake(id: ThreadId, class: Class, dom: u32) {
+    arch::cpu::without_interrupts(|| {
+        let cpu = arch::smp::cpu_index();
+        let kick = with_state(|st| {
+            let Some(i) = st.blocked.iter().position(|&t| t == id) else {
+                if !st.wake_pending.contains(&id) {
+                    st.wake_pending.push(id);
+                }
+                return None;
+            };
+            st.blocked.swap_remove(i);
+            let q = st.idle_cpu(cpu).unwrap_or(cpu);
+            st.sched.make_runnable(q, id, class, dom, false);
+            (q != cpu).then_some(q)
+        })
+        .flatten();
+        if let Some(k) = kick {
+            arch::smp::send_resched(k);
+        }
+    });
+}
+
 /// Give up the CPU to other runnable tasks of the same or higher class.
 pub fn yield_now() {
     arch::cpu::without_interrupts(|| {
@@ -547,16 +628,20 @@ pub fn yield_now() {
 pub fn kill(id: ThreadId) -> Result<(), TaskError> {
     arch::cpu::without_interrupts(|| {
         arch::task::kill(id)?;
-        let running_on = with_state(|st| {
+        let (running_on, dom) = with_state(|st| {
             let running_on = st.sched.remove(id);
             st.sleepers.retain(|s| s.id != id);
             let ticks = st.ticks;
-            if let Some(p) = st.procs.get_mut(&id) {
+            let dom = st.procs.get_mut(&id).map(|p| {
                 p.exit.get_or_insert((ExitReason::Killed, ticks));
-            }
-            running_on
+                p.domain
+            });
+            (running_on, dom)
         })
-        .flatten();
+        .unwrap_or((None, None));
+        if let Some(dom) = dom {
+            crate::spec::forget_domain(dom);
+        }
         if let Some(cpu) = running_on {
             arch::smp::send_resched(cpu);
         }
@@ -591,6 +676,9 @@ pub fn collect(id: ThreadId) -> Option<Process> {
 /// End the calling user thread and switch away for good.
 pub fn exit_current(reason: ExitReason) -> ! {
     arch::cpu::disable_interrupts();
+    if let Some(dom) = with_current(|p| p.domain) {
+        crate::spec::forget_domain(dom);
+    }
     let cpu = arch::smp::cpu_index();
     let me = arch::task::current();
     let d = with_state(|st| {
@@ -663,6 +751,10 @@ fn on_syscall(frame: &mut SyscallFrame<'_>) {
         }
         sys::YIELD => {
             yield_now();
+            Ok(0)
+        }
+        sys::SLEEP => {
+            sleep_ticks(args[0].div_ceil(1_000_000_000 / u64::from(TICK_HZ)).max(1));
             Ok(0)
         }
         number => crate::syscall::dispatch(number, args),

@@ -88,7 +88,7 @@ flowchart TB
 
 | Crate | Kind | Portable / host-testable | Notes |
 |---|---|---|---|
-| `jako-kernel` | bin | no | Entry point and wiring. Forbids `unsafe`. |
+| `jako-kernel` | bin | no | Entry point and wiring: processes, syscalls, the VFS (initramfs plus the `/tmp` tmpfs), and `spec`, the in-kernel learner and speculation engine on the syscall path (ADR-0030). Forbids `unsafe`. |
 | `jako-hal` | lib | yes | Safe traits: `PageTable`, `FrameAlloc`, `InterruptController`, `Timer`, `CpuLocal`, `UserContext`. |
 | `jako-arch-x86_64` | lib | no | Limine handoff, 4-level paging, GDT/TSS/IDT, LAPIC/IOAPIC, TSC/HPET, context switch, user entry. |
 | `jako-abi` | lib | yes | Syscall numbers, `Errno`, handles, rights. `MIT OR Apache-2.0`. |

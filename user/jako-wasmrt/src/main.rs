@@ -61,6 +61,12 @@ impl Platform for Jako {
     fn random(&mut self, buf: &mut [u8]) -> Result<(), Errno> {
         sys::random(buf)
     }
+    fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), Errno> {
+        sys::unlink(dir, path)
+    }
+    fn sleep_ns(&mut self, ns: u64) -> Result<(), Errno> {
+        sys::sleep(ns)
+    }
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, Errno> {

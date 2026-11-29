@@ -61,6 +61,14 @@ pub trait Platform {
     fn clock_ns(&mut self, clock: ClockId) -> Result<u64, Errno>;
     /// `sys::RANDOM`
     fn random(&mut self, buf: &mut [u8]) -> Result<(), Errno>;
+    /// `sys::UNLINK`
+    fn unlink(&mut self, _dir: Handle, _path: &str) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+    /// `sys::SLEEP`
+    fn sleep_ns(&mut self, _ns: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
 }
 
 /// How a run ended.

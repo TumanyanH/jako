@@ -45,6 +45,12 @@ pub mod sys {
     /// `args(ptr, len) -> total_len`. Copy the process's argument string
     /// (space-separated, UTF-8) into the buffer; returns its full length.
     pub const ARGS: u64 = 14;
+    /// `unlink(dir, path_ptr, path_len) -> 0`: remove a file or an empty
+    /// directory. Needs `READ | WRITE` on `dir`.
+    pub const UNLINK: u64 = 15;
+    /// `sleep(ns) -> 0`: block for at least `ns` nanoseconds (rounded up to
+    /// the 1 ms scheduler tick).
+    pub const SLEEP: u64 = 16;
 }
 
 /// Handles every new process starts with.
@@ -54,6 +60,8 @@ pub mod handles {
     pub const CONSOLE: Handle = Handle(0);
     /// Root directory of the initial filesystem (`READ`).
     pub const ROOT: Handle = Handle(1);
+    /// The writable RAM filesystem mounted at `/tmp` (`READ | WRITE`).
+    pub const TMP: Handle = Handle(2);
 }
 
 /// Process exit codes with a fixed meaning.
@@ -72,12 +80,17 @@ pub mod exit {
 pub mod open_flags {
     /// The target must be a directory.
     pub const DIRECTORY: u64 = 1 << 0;
-    /// Open for writing (rejected on read-only filesystems with `ReadOnly`).
+    /// Open for writing. Needs `WRITE` on the directory handle (else
+    /// `Perm`); rejected on read-only filesystems with `ReadOnly`. The new
+    /// handle gets `READ | WRITE`.
     pub const WRITE: u64 = 1 << 1;
-    /// Create if missing (also rejected with `ReadOnly`).
+    /// Create if missing (a directory if `DIRECTORY` is also set). Implies
+    /// `WRITE` for the access check.
     pub const CREATE: u64 = 1 << 2;
-    /// Truncate (also rejected with `ReadOnly`).
+    /// Truncate to length 0. Implies `WRITE` for the access check.
     pub const TRUNCATE: u64 = 1 << 3;
+    /// With `CREATE`: fail with `Exist` if the name exists.
+    pub const EXCLUSIVE: u64 = 1 << 4;
 }
 
 /// Error codes returned (negated) by system calls.

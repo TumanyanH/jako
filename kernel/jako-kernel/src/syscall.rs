@@ -12,13 +12,15 @@
 use crate::arch;
 use crate::arch::mm::space::{AddressSpace, UserPerms};
 use crate::proc::{self, KernelObject};
-use crate::vfs;
+use crate::spec;
+use crate::vfs::{self, Node};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use jako_abi::{ClockId, DirEntryHeader, Errno, FileKind, Handle, Rights, Stat, open_flags, sys};
 use jako_core::cap::CapError;
-use jako_fs::{Fs, MAX_PATH};
+use jako_fs::MAX_PATH;
+use jako_intent_graph::OpKind;
 
 /// Largest single read or write; bigger requests are served partially.
 const MAX_IO: usize = 64 * 1024;
@@ -47,10 +49,6 @@ fn len(raw: u64, max: usize) -> Result<usize, Errno> {
 
 fn space() -> Result<AddressSpace, Errno> {
     proc::with_current(|p| p.space.clone()).ok_or(Errno::Inval)
-}
-
-fn fs() -> Result<&'static Fs<'static>, Errno> {
-    vfs::get().ok_or(Errno::NoEnt)
 }
 
 /// Clone the object behind `h` after checking `rights`.
@@ -82,12 +80,21 @@ fn path_arg(ptr: u64, raw_len: u64) -> Result<alloc::string::String, Errno> {
     alloc::string::String::from_utf8(copy_in(ptr, n)?).map_err(|_| Errno::Inval)
 }
 
-/// Directory inode behind handle `h` (requires `READ`).
-fn dir(h: u64) -> Result<jako_fs::Ino, Errno> {
-    match object(h, Rights::READ)? {
-        KernelObject::Dir(ino) => Ok(ino),
+/// Directory behind handle `h`, which must carry `rights`.
+fn dir(h: u64, rights: Rights) -> Result<Node, Errno> {
+    match object(h, rights)? {
+        KernelObject::Dir(node) => Ok(node),
         _ => Err(Errno::NotDir),
     }
+}
+
+/// Move the offset of file handle `raw` by `n` bytes.
+fn advance(raw: Handle, n: u64) {
+    proc::with_current(|p| {
+        if let Ok(KernelObject::File { offset, .. }) = p.handles.get_mut(raw, Rights::READ) {
+            *offset += n;
+        }
+    });
 }
 
 /// Dispatch syscall `number` (except EXIT / DEBUG_PROGRESS / YIELD, handled in `proc`).
@@ -105,11 +112,13 @@ pub fn dispatch(number: u64, a: [u64; 6]) -> Result<u64, Errno> {
         sys::MAP_ANON => map_anon(a[0]),
         sys::SEEK => seek(a[0], a[1], a[2]),
         sys::ARGS => args(a[0], a[1]),
+        sys::UNLINK => unlink(a[0], a[1], a[2]),
         _ => Err(Errno::NoSys),
     }
 }
 
 fn write(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
+    let raw = handle(h)?;
     match object(h, Rights::WRITE)? {
         KernelObject::Console => {
             let data = copy_in(ptr, len(n, MAX_IO)?)?;
@@ -117,43 +126,71 @@ fn write(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
             proc::capture_output(&data);
             Ok(data.len() as u64)
         }
-        // Files and directories are never handed out with WRITE on a read-only fs.
-        _ => Err(Errno::ReadOnly),
+        KernelObject::File { node, offset } => {
+            let data = copy_in(ptr, len(n, MAX_IO)?)?;
+            let done = vfs::write(node, offset, &data)?;
+            advance(raw, done as u64);
+            Ok(done as u64)
+        }
+        KernelObject::Dir(_) => Err(Errno::IsDir),
     }
 }
 
 fn read(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
     let raw = handle(h)?;
-    let KernelObject::File { ino, offset } = object(h, Rights::READ)? else {
+    let KernelObject::File { node, offset } = object(h, Rights::READ)? else {
         return Err(Errno::IsDir);
     };
     let mut buf = vec![0u8; len(n, MAX_IO)?];
-    let got = fs()?.read(ino, offset, &mut buf)?;
+    let got = vfs::read(node, offset, &mut buf)?;
     copy_out(ptr, buf.get(..got).unwrap_or(&[]))?;
-    proc::with_current(|p| {
-        if let Ok(KernelObject::File { offset, .. }) = p.handles.get_mut(raw, Rights::READ) {
-            *offset += got as u64;
-        }
-    });
+    advance(raw, got as u64);
     Ok(got as u64)
 }
 
+/// Open `path` from directory handle `dir_h`.
+///
+/// - Needs `READ` on the directory, and also `WRITE` to write, create or
+///   truncate (else `Perm`).
+/// - A file opened for writing gets `READ | WRITE`; a directory inherits
+///   the directory handle's `WRITE`; anything else gets `READ`.
 fn open(dir_h: u64, path_ptr: u64, path_len: u64, flags: u64) -> Result<u64, Errno> {
-    let dir = dir(dir_h)?;
+    let raw = handle(dir_h)?;
+    let dir = dir(dir_h, Rights::READ)?;
     let path = path_arg(path_ptr, path_len)?;
-    if flags & (open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE) != 0 {
-        return Err(Errno::ReadOnly);
+    let dir_rights =
+        proc::with_current(|p| p.handles.rights(raw).map_err(cap_err)).ok_or(Errno::Inval)??;
+    let writes = flags & (open_flags::WRITE | open_flags::CREATE | open_flags::TRUNCATE) != 0;
+    if writes && !dir_rights.contains(Rights::WRITE) {
+        return Err(Errno::Perm);
     }
-    let fs = fs()?;
-    let ino = fs.lookup(dir, &path)?;
-    let object = match fs.kind(ino)? {
-        FileKind::Directory => KernelObject::Dir(ino),
-        _ if flags & open_flags::DIRECTORY != 0 => return Err(Errno::NotDir),
-        _ => KernelObject::File { ino, offset: 0 },
+    let node = vfs::open(dir, &path, flags)?;
+    let (object, rights) = match vfs::kind(node)? {
+        FileKind::Directory => (
+            KernelObject::Dir(node),
+            if node.writable() && dir_rights.contains(Rights::WRITE) {
+                Rights::READ.with(Rights::WRITE)
+            } else {
+                Rights::READ
+            },
+        ),
+        _ => (
+            KernelObject::File { node, offset: 0 },
+            if writes {
+                Rights::READ.with(Rights::WRITE)
+            } else {
+                Rights::READ
+            },
+        ),
     };
-    // A new handle never has more rights than read: the fs is read-only.
-    let h = proc::with_current(|p| p.handles.insert(object, Rights::READ).map_err(cap_err))
+    let h = proc::with_current(|p| p.handles.insert(object, rights).map_err(cap_err))
         .ok_or(Errno::Inval)??;
+    let op = if writes {
+        OpKind::OpenWrite
+    } else {
+        OpKind::Open
+    };
+    spec::observe(op, raw.0, dir, &path);
     Ok(u64::from(h.0))
 }
 
@@ -170,16 +207,23 @@ fn stat_of(object: &KernelObject) -> Result<Stat, Errno> {
             size: 0,
             version: 1,
         }),
-        KernelObject::Dir(ino) | KernelObject::File { ino, .. } => fs()?.stat(*ino),
+        KernelObject::Dir(node) | KernelObject::File { node, .. } => vfs::stat(*node, &mut ()),
     }
 }
 
+/// `stat` by path: served from a committed level-B branch when one
+/// validates (see `spec`), and otherwise computed. The result, success or
+/// error, is the same either way.
 fn stat(dir_h: u64, path_ptr: u64, path_len: u64, out: u64) -> Result<u64, Errno> {
-    let dir = dir(dir_h)?;
+    let raw = handle(dir_h)?;
+    let dir = dir(dir_h, Rights::READ)?;
     let path = path_arg(path_ptr, path_len)?;
-    let fs = fs()?;
-    let st = fs.stat(fs.lookup(dir, &path)?)?;
-    copy_out(out, &st.encode())?;
+    let result = match spec::serve_stat(raw.0, dir, &path) {
+        Some(r) => r,
+        None => vfs::stat_path(dir, &path, &mut ()),
+    };
+    spec::observe(OpKind::Stat, raw.0, dir, &path);
+    copy_out(out, &result?.encode())?;
     Ok(0)
 }
 
@@ -196,12 +240,12 @@ fn fstat(h: u64, out: u64) -> Result<u64, Errno> {
 }
 
 fn readdir(dir_h: u64, index: u64, out: u64, out_len: u64) -> Result<u64, Errno> {
-    let dir = dir(dir_h)?;
-    let Some((ino, name, kind)) = fs()?.readdir(dir, index)? else {
+    let dir = dir(dir_h, Rights::READ)?;
+    let Some((ino, name, kind)) = vfs::readdir(dir, index)? else {
         return Ok(0);
     };
     let header = DirEntryHeader {
-        ino: ino.0,
+        ino,
         kind,
         name_len: u16::try_from(name.len()).map_err(|_| Errno::NameTooLong)?,
     };
@@ -218,10 +262,10 @@ fn readdir(dir_h: u64, index: u64, out: u64, out_len: u64) -> Result<u64, Errno>
 
 fn seek(h: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
     let raw = handle(h)?;
-    let KernelObject::File { ino, offset: cur } = object(h, Rights::READ)? else {
+    let KernelObject::File { node, offset: cur } = object(h, Rights::READ)? else {
         return Err(Errno::Inval);
     };
-    let size = fs()?.stat(ino)?.size;
+    let size = vfs::stat(node, &mut ())?.size;
     let base = match whence {
         0 => 0i128,
         1 => i128::from(cur),
@@ -235,6 +279,13 @@ fn seek(h: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
         }
     });
     Ok(new)
+}
+
+fn unlink(dir_h: u64, path_ptr: u64, path_len: u64) -> Result<u64, Errno> {
+    let dir = dir(dir_h, Rights::READ.with(Rights::WRITE))?;
+    let path = path_arg(path_ptr, path_len)?;
+    vfs::unlink(dir, &path)?;
+    Ok(0)
 }
 
 fn clock(id: u64) -> Result<u64, Errno> {

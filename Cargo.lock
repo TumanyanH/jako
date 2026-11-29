@@ -190,6 +190,10 @@ name = "jako-app-hello"
 version = "0.0.0"
 
 [[package]]
+name = "jako-app-notes"
+version = "0.0.0"
+
+[[package]]
 name = "jako-app-spin"
 version = "0.0.0"
 
@@ -235,7 +239,10 @@ dependencies = [
  "jako-arch-x86_64",
  "jako-core",
  "jako-fs",
+ "jako-intent-graph",
+ "jako-learner",
  "jako-mm",
+ "jako-speculation",
 ]
 
 [[package]]

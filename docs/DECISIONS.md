@@ -3,6 +3,35 @@
 
 Format: each entry has a status (**Decided** or **Open**), a context, the decision or recommendation, and the alternatives. Decided entries change only through a new ADR that supersedes them.
 
+### ADR-0030 — M6 (b): how the kernel runs level B (implements ADR-0024, ADR-0027, ADR-0028)
+- **Status:** Decided (2026-11-30, during M6).
+- **`/tmp`:**
+  - The tmpfs is mounted at `/tmp` and reached in two ways:
+    - through `ROOT`, read-only: a walk that reaches the name `tmp` in the initramfs root continues in the tmpfs;
+    - through a new initial handle, `handles::TMP` (`READ | WRITE`). WASI pre-opens it as fd 4, `/tmp`.
+  - `ROOT` stays read-only. Writing, creating or truncating needs `WRITE` on the directory handle (otherwise `Perm`), and on the initramfs it gives `ReadOnly`.
+  - `..` never leads out of the tmpfs: `/tmp/..` gives `NotCapable`. That is stricter than POSIX, and it never widens a capability.
+  - New calls: `UNLINK` (15) and `SLEEP` (16). The `EXCLUSIVE` open flag. WASI gains `path_unlink_file`, `path_remove_directory`, `path_create_directory` and a clock-only `poll_oneoff`.
+- **What level B covers in M6:** `stat` by path, success and error results alike.
+  - Only calls through the pre-opened root handles (`ROOT`, `TMP`) are traced and speculated. Their paths have a canonical absolute form for the learner.
+  - Each domain remembers the exact `(handle, path)` its app used for a template, so the predicted args match the real call byte for byte.
+  - Reads by handle (`READ`, `READDIR`) need predicted handle numbers and offsets. They wait for M7's `jdocs` workload, together with level A.
+- **The worker:**
+  - One kernel thread runs every branch, in the `Speculative` class and the branch's trust domain, so M5b core scheduling applies to it.
+  - It serves one domain at a time: admission passes the domain it is serving as `allowed_domain`.
+  - It blocks when idle (`proc::block_current` / `proc::wake`, with an early-wake token, so no wake-up is lost).
+  - It holds no handles and calls nothing that writes.
+- **Atomicity:**
+  - The tmpfs lock is the object lock for every tmpfs object (ARCHITECTURE §6). A branch's reads, a commit's validation and every write are each atomic under it.
+  - Lock order: tmpfs, then the speculation state. The process lock is never taken while the speculation state is held.
+  - The initramfs is immutable and records nothing in read-sets.
+- **Capability generation:** every `close` bumps the handle table's generation, so a branch parked before a `close` aborts as `CapRevoked`. That is conservative: it costs hits, never correctness.
+- **Eviction:** a domain's branches are aborted and freed when its process exits or is killed. When the engine is full, the oldest parked branch is dropped.
+- **Shadow check:** a test switch recomputes every committed result under the same lock and counts mismatches. The M6 (b) test requires zero.
+- **Alternatives:**
+  - a worker per domain: more threads, and no simpler, because the scheduler already handles domains;
+  - speculating inside the app's own syscall, before it returns: no latency is hidden, and it lengthens the real call.
+
 ---
 
 ## Decided

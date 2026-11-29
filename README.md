@@ -93,6 +93,8 @@ cargo xtask run --smp=4 -- /bin/cat.wasm /etc/motd   # another program, 4 CPUs
 cargo xtask run --smp=4,cores=2,threads=2 --mem=1G   # 2 SMT cores, 1 GiB
 cargo xtask run --kvm --smp=4                        # hardware virtualization
 cargo xtask run --exit -- /bin/analyze.wasm /bin/cat.wasm   # power off when done
+cargo xtask run --exit -- /bin/notes.wasm 12         # the M6 workload; prints speculation counters
+cargo xtask run --no-spec --exit -- /bin/notes.wasm 12   # the same with speculation off
 cargo xtask run --tests --kvm --smp=4                # the in-kernel tests, interactively
 cargo xtask run --gdb                                # paused, GDB stub on :1234
 ```
@@ -106,9 +108,12 @@ cargo xtask run --gdb                                # paused, GDB stub on :1234
 | `--gdb` | start paused with a GDB stub on `:1234`; xtask prints the `gdb` command to attach |
 | `--tests` | boot the `test-boot` kernel, which runs the in-kernel tests |
 | `--exit` | power QEMU off when the program ends; xtask exits 0 only if the program exited with 0 |
+| `--no-spec` | boot with speculation off (`spec=off`) |
 | `--release` | release-mode kernel |
 
-xtask passes the program to the kernel through the Limine `cmdline:` (`[jako.exit] [--] PROGRAM ARGS...`).
+xtask passes the program to the kernel through the Limine `cmdline:` (`[jako.exit] [spec=off] [--] PROGRAM ARGS...`).
+
+Programs see a read-only `/` (the initramfs) and a writable, in-memory `/tmp`, which starts empty at each boot.
 
 ## License
 
