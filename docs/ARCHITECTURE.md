@@ -250,7 +250,7 @@ flowchart LR
   - timers inside branches coarsened to 1 ms *(to tune)*;
   - a per-domain speculative cache tier. Pages fetched speculatively are visible only to their domain until commit promotes them, so another domain cannot time a lookup to learn what was prefetched;
   - a global kill-switch (`spec=off`) and per-domain opt-out.
-- **Honest limit:** these measures reduce side channels but do not eliminate them. Speculation deliberately changes latency, and latency is observable. A same-domain observer learning its own predictions is acceptable. A cross-domain observer is the threat, and the mitigations target that case. A dedicated threat-model review happens before M6 ends.
+- **Honest limit:** these measures reduce side channels but do not eliminate them. Speculation deliberately changes latency, and latency is observable. A same-domain observer learning its own predictions is acceptable. A cross-domain observer is the threat, and the mitigations target that case. The M6 threat-model review is [THREAT_MODEL.md](THREAT_MODEL.md). It also lists which of these measures are built and which come later.
 
 ### Privacy of traces
 - Traces and graphs are **private user data**.

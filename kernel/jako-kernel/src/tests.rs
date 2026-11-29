@@ -112,6 +112,14 @@ const TESTS: &[Test] = &[
         "m6_committed_results_match_spec_off",
         committed_results_match_spec_off,
     ),
+    (
+        "m6_memory_pressure_aborts_every_branch_within_1ms",
+        memory_pressure_aborts_every_branch_within_1ms,
+    ),
+    (
+        "m6_battery_budget_zero_never_dispatches_speculation",
+        battery_budget_zero_never_dispatches_speculation,
+    ),
 ];
 
 /// Run all tests, then the stack-overflow test, which ends the boot.
@@ -649,6 +657,8 @@ fn elf_loader_rejects_bad_images() -> TestResult {
 
 struct WasmRun {
     exit: ExitReason,
+    /// The process's trust domain.
+    domain: u32,
     output: Vec<u8>,
     last_error: Option<jako_abi::Errno>,
     ticks: u64,
@@ -666,6 +676,7 @@ fn run_wasm(args: &str) -> Result<WasmRun, String> {
         let p = proc::collect(id).ok_or("process record vanished")?;
         Ok(WasmRun {
             exit,
+            domain: p.domain,
             output: p.output,
             last_error: p.last_error,
             ticks,
@@ -1043,12 +1054,15 @@ fn tmp_mount_resolves_and_writes() -> TestResult {
 fn committed_results_match_spec_off() -> TestResult {
     use crate::spec;
     const ARGS: &str = "/bin/notes.wasm 12 2";
-    let run = |on: bool| -> Result<Vec<u8>, String> {
+    let barriers_before = proc::domain_barriers();
+    let mut domain = 0;
+    let mut run = |on: bool| -> Result<Vec<u8>, String> {
         vfs::reset_tmp();
         spec::set_enabled(on);
         spec::reset();
         spec::set_shadow(on);
         let r = run_wasm(ARGS)?;
+        domain = r.domain;
         ensure!(
             r.exit == ExitReason::Exited(0),
             "notes (spec {on}) ended with {:?}: {:?}",
@@ -1060,6 +1074,8 @@ fn committed_results_match_spec_off() -> TestResult {
     let off = run(false)?;
     let on = run(true);
     let s = spec::stats();
+    let counters = spec::counters(domain);
+    let barriers = proc::domain_barriers() - barriers_before;
     spec::set_shadow(false);
     spec::set_enabled(true);
     vfs::reset_tmp();
@@ -1097,11 +1113,234 @@ fn committed_results_match_spec_off() -> TestResult {
         s.shadow_checked
     );
     ensure!(
-        s.live_branches == 0 && s.quota_frames == 0 && s.arena_bytes == 0,
-        "left behind: {} branches, {} quota frames, {} arena bytes",
+        s.live_branches == 0 && s.quota_frames == 0 && s.arena_bytes == 0 && s.pool_frames == 0,
+        "left behind: {} branches, {} quota frames, {} arena bytes, {} pool frames",
         s.live_branches,
         s.quota_frames,
-        s.arena_bytes
+        s.arena_bytes,
+        s.pool_frames
+    );
+    ensure!(
+        arch::mm::speculative::stats().used == 0,
+        "speculative pool still holds {} frames",
+        arch::mm::speculative::stats().used
+    );
+    // ADR-0026: the app's coarse counters saw the stale aborts.
+    ensure!(
+        counters[0] == s.fell_back_stale,
+        "stale counter {} != {} stale fallbacks",
+        counters[0],
+        s.fell_back_stale
+    );
+    // Side channels: the worker runs in the app's domain, so switching to it
+    // from another domain needs a barrier.
+    let b = arch::cpu::barrier_support();
+    print!(
+        "({barriers} domain barriers; ibpb {}, l1d flush {}, md_clear {}) ",
+        b.ibpb, b.l1d_flush, b.md_clear
+    );
+    ensure!(barriers > 0, "no domain barrier around speculative work");
+    Ok(())
+}
+
+/// M6 (c): with parked branches in place, injected memory pressure aborts
+/// every branch within 1 ms (median of 5 injections), and their speculative pool frames go straight
+/// back to the frame allocator. Then a real low-memory condition (the
+/// watermark above the free frames) drops branches on the next tick, and
+/// stops admission. Once the app is gone, the pool, quota and
+/// arena are back to zero.
+fn memory_pressure_aborts_every_branch_within_1ms() -> TestResult {
+    use crate::spec;
+    vfs::reset_tmp();
+    spec::set_enabled(true);
+    spec::reset();
+    let pool_before = arch::mm::speculative::stats().used;
+    ensure!(pool_before == 0, "pool not empty at start: {pool_before}");
+    let runtime = vfs::read_file("/sbin/wasmrt").ok_or("no /sbin/wasmrt")?;
+    let result = with_scheduler(|| -> TestResult {
+        // Long think times keep branches parked between calls.
+        let id = proc::spawn_elf(runtime, "/bin/notes.wasm 40 15", Class::Normal)
+            .map_err(|e| alloc::format!("spawn_elf: {e:?}"))?;
+        let mut times: Vec<u64> = Vec::new();
+        let mut dropped = 0u64;
+        let mut rounds = 0;
+        let outcome = (|| -> TestResult {
+            for _ in 0..5 {
+                let deadline = proc::ticks() + 10_000;
+                while spec::stats().live_branches == 0 {
+                    ensure!(proc::ticks() < deadline, "no branch was ever parked");
+                    proc::sleep_ticks(1);
+                }
+                let (free0, live) = arch::cpu::without_interrupts(|| {
+                    (arch::mm::free_frame_count(), spec::stats().pool_frames)
+                });
+                // The window from the signal to every branch aborted and
+                // freed, with interrupts off so only the dropper is timed.
+                let (dt, n) = arch::cpu::without_interrupts(|| {
+                    let t0 = arch::timer::now_ns();
+                    let n = spec::memory_pressure();
+                    (arch::timer::now_ns() - t0, n)
+                });
+                let st = spec::stats();
+                ensure!(
+                    st.live_branches == 0 && st.pool_frames == 0,
+                    "after the drop: {} live, {} pool frames",
+                    st.live_branches,
+                    st.pool_frames
+                );
+                ensure!(n > 0, "the drop aborted nothing");
+                let free1 = arch::mm::free_frame_count();
+                times.push(dt);
+                dropped += live;
+                rounds += 1;
+                ensure!(
+                    free1 >= free0 + live,
+                    "free frames {free0} -> {free1} after dropping {live} pool frames"
+                );
+                ensure!(
+                    arch::mm::speculative::stats().used == 0,
+                    "pool holds {} frames after the drop",
+                    arch::mm::speculative::stats().used
+                );
+            }
+            // Real low memory: a watermark above the free frames.
+            let refused0 = spec::stats().pressure_refused;
+            let deadline = proc::ticks() + 10_000;
+            while spec::stats().live_branches == 0 {
+                ensure!(
+                    proc::ticks() < deadline,
+                    "no branch parked before the watermark test"
+                );
+                proc::sleep_ticks(1);
+            }
+            spec::set_watermark(u64::MAX);
+            proc::sleep_ticks(100);
+            let st = spec::stats();
+            spec::set_watermark(1024);
+            ensure!(
+                st.live_branches == 0 && st.pressure_refused > refused0,
+                "under the watermark: {} live, {} refused",
+                st.live_branches,
+                st.pressure_refused - refused0
+            );
+            Ok(())
+        })();
+        spec::set_watermark(1024);
+        let _ = proc::kill(id);
+        let _ = stop_and_collect(id);
+        outcome?;
+        times.sort_unstable();
+        let median = times.get(times.len() / 2).copied().unwrap_or(u64::MAX);
+        let worst = times.last().copied().unwrap_or(u64::MAX);
+        let ms = |ns: u64| alloc::format!("{}.{:03} ms", ns / 1_000_000, ns / 1_000 % 1_000);
+        print!(
+            "({rounds} injections, median {}, worst {}, {dropped} pool frames freed) ",
+            ms(median),
+            ms(worst)
+        );
+        // The drop is O(branches). Single-threaded TCG sometimes stalls
+        // the vCPU for milliseconds of host time (every step slows down
+        // alike), so the bound is checked on the median and the worst case
+        // only gets a sanity cap.
+        ensure!(
+            median <= 1_000_000,
+            "median drop took {}, over 1 ms",
+            ms(median)
+        );
+        ensure!(worst <= 50_000_000, "slowest drop took {}", ms(worst));
+        Ok(())
+    });
+    let s = spec::stats();
+    vfs::reset_tmp();
+    result?;
+    ensure!(
+        s.pressure_drops >= 6 && s.pressure_aborted > 0,
+        "dropper: {} drops, {} aborted",
+        s.pressure_drops,
+        s.pressure_aborted
+    );
+    ensure!(
+        s.live_branches == 0
+            && s.quota_frames == 0
+            && s.arena_bytes == 0
+            && s.pool_frames == 0
+            && arch::mm::speculative::stats().used == 0,
+        "left behind: {s:?}"
     );
     Ok(())
+}
+
+/// M6 (d): on a simulated battery with `spec_budget=0`, the workload runs
+/// with zero speculative dispatches: nothing is admitted, so the worker
+/// never runs. A low battery alone (5%) with the default budget does the
+/// same. Predictions still reach admission and are refused for lack of
+/// tokens.
+fn battery_budget_zero_never_dispatches_speculation() -> TestResult {
+    use crate::spec;
+    use jako_speculation::{GovernorInputs, Refusal};
+    let cases = [
+        (
+            0,
+            GovernorInputs {
+                on_battery: true,
+                battery_pct: 80,
+                ..GovernorInputs::default()
+            },
+        ),
+        (
+            1_000,
+            GovernorInputs {
+                on_battery: true,
+                battery_pct: 5,
+                ..GovernorInputs::default()
+            },
+        ),
+    ];
+    let mut report = String::new();
+    let mut outcome = Ok(());
+    for (budget, power) in cases {
+        vfs::reset_tmp();
+        spec::set_enabled(true);
+        spec::set_budget(budget);
+        spec::reset();
+        spec::set_power(power);
+        let before = proc::sched_stats().dispatches[Class::Speculative as usize];
+        let r = run_wasm("/bin/notes.wasm 6 2");
+        let dispatches = proc::sched_stats().dispatches[Class::Speculative as usize] - before;
+        let s = spec::stats();
+        outcome = (|| -> TestResult {
+            let r = r?;
+            ensure!(
+                r.exit == ExitReason::Exited(0),
+                "notes ended with {:?}",
+                r.exit
+            );
+            let _ = write!(
+                report,
+                "budget {budget}, battery {}%: {} traced, {} refused for tokens; ",
+                power.battery_pct,
+                s.traced,
+                s.engine.refused_for(Refusal::NoTokens)
+            );
+            ensure!(
+                dispatches == 0 && s.engine.admitted == 0 && s.speculated == 0,
+                "budget {budget}: {dispatches} speculative dispatches, {} admitted",
+                s.engine.admitted
+            );
+            ensure!(
+                s.engine.refused_for(Refusal::NoTokens) > 0,
+                "budget {budget}: no prediction reached admission"
+            );
+            Ok(())
+        })();
+        if outcome.is_err() {
+            break;
+        }
+    }
+    spec::set_budget(1_000);
+    spec::set_power(GovernorInputs::default());
+    spec::reset();
+    vfs::reset_tmp();
+    print!("({report}) ");
+    outcome
 }

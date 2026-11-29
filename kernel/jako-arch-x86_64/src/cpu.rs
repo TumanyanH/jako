@@ -90,12 +90,17 @@ pub(crate) enum Msr {
     Fmask = 0xC000_0084,
     GsBase = 0xC000_0101,
     KernelGsBase = 0xC000_0102,
+    /// `IA32_PRED_CMD` (write-only; only if CPUID reports IBPB).
+    PredCmd = 0x49,
+    /// `IA32_FLUSH_CMD` (write-only; only if CPUID reports L1D_FLUSH).
+    FlushCmd = 0x10B,
 }
 
 pub(crate) fn read_msr(msr: Msr) -> u64 {
     let (lo, hi): (u32, u32);
-    // SAFETY: every `Msr` variant names an architectural MSR present on all
-    // x86_64 CPUs, so `rdmsr` cannot fault.
+    // SAFETY: the kernel reads only the architectural MSRs (never the
+    // write-only command MSRs), which exist on all x86_64 CPUs, so `rdmsr`
+    // cannot fault.
     unsafe {
         asm!("rdmsr", in("ecx") msr as u32, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags))
     }
@@ -139,6 +144,76 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
         enable_interrupts();
     }
     result
+}
+
+/// Domain-switch barriers the CPU supports (ARCHITECTURE §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Barriers {
+    /// Indirect branch prediction barrier (CPUID.(7,0):EDX[26], or on AMD
+    /// CPUID.(0x80000008):EBX[12]).
+    pub ibpb: bool,
+    /// L1 data cache flush (CPUID.(7,0):EDX[28]; Intel only, since AMD
+    /// is not affected by L1TF).
+    pub l1d_flush: bool,
+    /// `VERW` clears CPU buffers (MDS mitigation, CPUID.(7,0):EDX[10]).
+    pub md_clear: bool,
+}
+
+/// Bit 0: known; bit 1: IBPB; bit 2: L1D flush; bit 3: MD_CLEAR.
+static BARRIERS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Which barriers this CPU supports (CPUID, cached; all CPUs are assumed
+/// to match the first one asked).
+pub fn barrier_support() -> Barriers {
+    use core::sync::atomic::Ordering;
+    let mut bits = BARRIERS.load(Ordering::Relaxed);
+    if bits & 1 == 0 {
+        let (max_leaf, ..) = cpuid(0, 0);
+        let edx7 = if max_leaf >= 7 { cpuid(7, 0).3 } else { 0 };
+        // AMD reports IBPB in CPUID.(0x80000008):EBX[12] instead.
+        let (max_ext, ..) = cpuid(0x8000_0000, 0);
+        let ebx_ext = if max_ext >= 0x8000_0008 {
+            cpuid(0x8000_0008, 0).1
+        } else {
+            0
+        };
+        let ibpb = edx7 & (1 << 26) != 0 || ebx_ext & (1 << 12) != 0;
+        let l1d = edx7 & (1 << 28) != 0;
+        let md_clear = edx7 & (1 << 10) != 0;
+        bits = 1 | (u8::from(ibpb) << 1) | (u8::from(l1d) << 2) | (u8::from(md_clear) << 3);
+        BARRIERS.store(bits, Ordering::Relaxed);
+    }
+    Barriers {
+        ibpb: bits & 2 != 0,
+        l1d_flush: bits & 4 != 0,
+        md_clear: bits & 8 != 0,
+    }
+}
+
+/// Issue the supported barriers before switching between trust domains,
+/// so the next domain inherits no branch-predictor or L1D state from the
+/// last. Returns what was issued.
+pub fn domain_barrier() -> Barriers {
+    let b = barrier_support();
+    if b.ibpb {
+        // SAFETY: CPUID reports IBPB, so IA32_PRED_CMD (Intel) / PRED_CMD
+        // (AMD, same index) exists; writing bit 0 only flushes predictor
+        // state.
+        unsafe { write_msr(Msr::PredCmd, 1) }
+    }
+    if b.l1d_flush {
+        // SAFETY: CPUID reports L1D_FLUSH, so IA32_FLUSH_CMD exists; writing
+        // bit 0 only writes back and invalidates the L1 data cache.
+        unsafe { write_msr(Msr::FlushCmd, 1) }
+    }
+    if b.md_clear {
+        let selector: u16 = crate::gdt::KERNEL_DS;
+        // SAFETY: `verw` with a memory operand only checks the selector's
+        // writability and sets ZF; with MD_CLEAR microcode it also clears
+        // the CPU's fill and store buffers. It touches no other state.
+        unsafe { asm!("verw word ptr [{}]", in(reg) &selector, options(nostack, readonly)) }
+    }
+    b
 }
 
 /// `cpuid` with `leaf` and `subleaf`: (eax, ebx, ecx, edx).

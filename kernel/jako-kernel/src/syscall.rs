@@ -113,6 +113,7 @@ pub fn dispatch(number: u64, a: [u64; 6]) -> Result<u64, Errno> {
         sys::SEEK => seek(a[0], a[1], a[2]),
         sys::ARGS => args(a[0], a[1]),
         sys::UNLINK => unlink(a[0], a[1], a[2]),
+        sys::SPEC_COUNTERS => spec_counters(a[0]),
         _ => Err(Errno::NoSys),
     }
 }
@@ -279,6 +280,23 @@ fn seek(h: u64, offset: u64, whence: u64) -> Result<u64, Errno> {
         }
     });
     Ok(new)
+}
+
+/// The caller's own abort counters by coarse class, and nothing finer
+/// (ADR-0026): no per-branch reasons, objects or times.
+fn spec_counters(out: u64) -> Result<u64, Errno> {
+    let domain = proc::with_current(|p| p.domain).ok_or(Errno::Inval)?;
+    let mut buf = [0u8; 32];
+    for (dst, v) in buf
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(spec::counters(domain))
+    {
+        *dst = v.to_le_bytes();
+    }
+    copy_out(out, &buf)?;
+    Ok(0)
 }
 
 fn unlink(dir_h: u64, path_ptr: u64, path_len: u64) -> Result<u64, Errno> {

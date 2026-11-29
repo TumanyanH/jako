@@ -31,6 +31,26 @@
 //! ([`set_shadow`], used by the tests) recomputes every committed result
 //! under the same lock and counts mismatches.
 //!
+//! # Memory
+//! Every admitted branch holds one frame from the speculative pool
+//! (`arch::mm::speculative`, 32 MiB with half per domain, ADR-0025), next to
+//! its arena in the engine. The frame is freed when the branch is reaped, so
+//! pool usage and the free-frame count return to baseline with the branches.
+//!
+//! The **memory-pressure dropper** aborts every branch and frees its frames:
+//! - at once, when memory pressure is signalled ([`memory_pressure`]; the
+//!   tests inject it this way);
+//! - on CPU 0's timer tick (every 1 ms), when the free frames are below a
+//!   watermark (default 4 MiB).
+//!
+//! No branch is admitted while memory is below the watermark.
+//!
+//! # Budget
+//! The governor's budget per 10 ms period is `spec_budget=N` on the command
+//! line (default 1000). Its power and thermal inputs are simulated
+//! ([`set_power`]). An allowance of 0 (budget 0, a low battery, critical
+//! heat) admits nothing, so the worker is never dispatched.
+//!
 //! # Locks
 //! The order is tmpfs lock, then `SPEC`. No process-state lock is ever
 //! taken while `SPEC` is held (waking the worker happens after it is
@@ -44,7 +64,7 @@ use crate::vfs::{self, Node};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use jako_abi::{Errno, Handle, Stat, handles};
 use jako_core::sched::Class;
 use jako_fs::Ino;
@@ -65,6 +85,12 @@ const REFILL_NS: u64 = 10_000_000;
 
 /// Whether speculation is on (`spec=off` on the command line clears it).
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// Governor budget per period (`spec_budget=N`).
+static BUDGET: AtomicU32 = AtomicU32::new(1_000);
+/// Live branches, readable without the lock (the tick checks it).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+/// Free frames below which every branch is dropped (default 4 MiB).
+static WATERMARK: AtomicU64 = AtomicU64::new(1024);
 static SPEC: IrqSpinLock<Option<Spec>> = IrqSpinLock::new(None);
 
 /// Counters of the kernel side, next to the engine's own.
@@ -93,6 +119,14 @@ pub struct SpecStats {
     pub quota_frames: u64,
     /// Branch arena bytes in use.
     pub arena_bytes: usize,
+    /// Speculative-pool frames held by branches.
+    pub pool_frames: u64,
+    /// Times the memory-pressure dropper fired.
+    pub pressure_drops: u64,
+    /// Branches it aborted.
+    pub pressure_aborted: u64,
+    /// Predictions not admitted because memory was below the watermark.
+    pub pressure_refused: u64,
 }
 
 /// A branch waiting for the worker.
@@ -129,12 +163,19 @@ struct Spec {
     worker_idle: bool,
     shadow: bool,
     last_refill: u64,
+    /// Simulated power and thermal inputs of the governor.
+    power: GovernorInputs,
+    /// The pool frame of each branch that has one: `(id, domain, phys)`.
+    frames: Vec<(BranchId, u32, u64)>,
     stats: SpecStats,
 }
 
 impl Spec {
     fn new() -> Self {
-        let mut engine = Engine::new(EngineConfig::default());
+        let mut engine = Engine::new(EngineConfig {
+            budget: BUDGET.load(Ordering::Relaxed),
+            ..EngineConfig::default()
+        });
         engine.set_enabled(ENABLED.load(Ordering::Relaxed));
         Self {
             engine,
@@ -148,6 +189,8 @@ impl Spec {
             worker_idle: true,
             shadow: false,
             last_refill: 0,
+            power: GovernorInputs::default(),
+            frames: Vec::new(),
             stats: SpecStats::default(),
         }
     }
@@ -165,9 +208,44 @@ impl Spec {
                 .any(|&(_, d, t)| d == domain && t == trigger)
     }
 
+    /// Free a finished branch and its pool frame.
     fn reap(&mut self, id: BranchId) {
         let _ = self.engine.reap(id);
+        if self.engine.state(id).is_none() {
+            self.release_frame(id);
+        }
         self.parked.retain(|&(p, _, _)| p != id);
+    }
+
+    fn release_frame(&mut self, id: BranchId) {
+        if let Some(i) = self.frames.iter().position(|&(b, _, _)| b == id) {
+            let (_, domain, phys) = self.frames.swap_remove(i);
+            // The frame came from the pool for this domain, so this succeeds.
+            let _ = arch::mm::speculative::free(DomainId(domain), phys);
+        }
+    }
+
+    /// Free every finished branch and the frames of branches that are gone.
+    fn sweep(&mut self) {
+        self.engine.reap_finished();
+        let mut i = 0;
+        while let Some(&(id, _, _)) = self.frames.get(i) {
+            if self.engine.state(id).is_none() {
+                self.release_frame(id);
+            } else {
+                i += 1;
+            }
+        }
+        let engine = &self.engine;
+        self.parked.retain(|&(id, _, _)| engine.state(id).is_some());
+    }
+
+    /// Abort every branch, drop queued work, and free everything.
+    fn drop_all(&mut self, detail: AbortDetail) -> usize {
+        let n = self.engine.abort_all(detail);
+        self.jobs.clear();
+        self.sweep();
+        n
     }
 
     /// Drop the oldest parked branch to make room.
@@ -175,7 +253,7 @@ impl Spec {
         match self.parked.pop_front() {
             Some((id, _, _)) => {
                 let _ = self.engine.abort(id, AbortDetail::Discarded);
-                let _ = self.engine.reap(id);
+                self.reap(id);
                 true
             }
             None => false,
@@ -192,10 +270,12 @@ impl Versions for TmpVersions<'_> {
     }
 }
 
-/// Start the subsystem: `enabled` is false for `spec=off`. Creates the
-/// worker thread (blocked until there is work).
-pub fn init(enabled: bool) -> Result<(), arch::task::TaskError> {
+/// Start the subsystem: `enabled` is false for `spec=off`, and `budget` is
+/// the governor's budget per period (`spec_budget=N`). Creates the worker
+/// thread (blocked until there is work).
+pub fn init(enabled: bool, budget: u32) -> Result<(), arch::task::TaskError> {
     ENABLED.store(enabled, Ordering::Relaxed);
+    BUDGET.store(budget, Ordering::Relaxed);
     let worker = proc::spawn_blocked_kernel_thread(worker_main)?;
     let mut s = Spec::new();
     s.worker = Some(worker);
@@ -215,10 +295,7 @@ pub fn set_enabled(on: bool) {
     with_spec(|s| {
         s.engine.set_enabled(on);
         if !on {
-            s.engine.abort_all(AbortDetail::Disabled);
-            s.jobs.clear();
-            s.parked.clear();
-            s.engine.reap_finished();
+            s.drop_all(AbortDetail::Disabled);
         }
     });
 }
@@ -227,11 +304,77 @@ pub fn set_enabled(on: bool) {
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 pub fn discard_all() {
     with_spec(|s| {
-        s.engine.abort_all(AbortDetail::Discarded);
-        s.jobs.clear();
-        s.parked.clear();
-        s.engine.reap_finished();
+        s.drop_all(AbortDetail::Discarded);
     });
+}
+
+/// Set the governor's budget per period. It takes effect at the next
+/// [`reset`] (tests) or boot (`spec_budget=N`).
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+pub fn set_budget(budget: u32) {
+    BUDGET.store(budget, Ordering::Relaxed);
+}
+
+/// Set the simulated power and thermal inputs, and start a governor period
+/// with them at once. An allowance of 0 aborts every running branch.
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+pub fn set_power(inputs: GovernorInputs) {
+    with_spec(|s| {
+        s.power = inputs;
+        s.engine.refill(inputs);
+        s.sweep();
+    });
+}
+
+/// Memory pressure: abort every branch and free its pool frame now.
+/// Callable from any context, including interrupts. Returns how many
+/// branches were aborted.
+pub fn memory_pressure() -> usize {
+    with_spec(|s| {
+        let n = s.drop_all(AbortDetail::MemoryPressure);
+        s.stats.pressure_drops += 1;
+        s.stats.pressure_aborted += n as u64;
+        n
+    })
+    .unwrap_or(0)
+}
+
+/// Set the free-frame watermark of the memory-pressure dropper.
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+pub fn set_watermark(frames: u64) {
+    WATERMARK.store(frames, Ordering::Relaxed);
+}
+
+/// Whether free memory is below the watermark.
+fn low_memory() -> bool {
+    arch::mm::free_frame_count() < WATERMARK.load(Ordering::Relaxed)
+}
+
+/// The watermark check of the memory-pressure dropper (CPU 0's timer
+/// tick, interrupt context).
+pub fn on_tick() {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if low_memory() {
+        memory_pressure();
+    }
+}
+
+/// The coarse abort counters of `domain` (ADR-0026), in [`AbortClass`]
+/// order: stale, mismatch, budget, policy.
+pub fn counters(domain: u32) -> [u64; 4] {
+    with_spec(|s| {
+        let c = s.engine.counters(DomainId(domain));
+        [
+            AbortClass::Stale,
+            AbortClass::Mismatch,
+            AbortClass::Budget,
+            AbortClass::Policy,
+        ]
+        .map(|k| c.get(k))
+    })
+    .unwrap_or_default()
 }
 
 /// Recompute every committed result and count mismatches (tests).
@@ -246,8 +389,7 @@ pub fn set_shadow(on: bool) {
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 pub fn reset() {
     with_spec(|s| {
-        s.jobs.clear();
-        s.engine.abort_all(AbortDetail::Discarded);
+        s.drop_all(AbortDetail::Discarded);
     });
     for _ in 0..1000 {
         if with_spec(|s| s.inflight.is_none()).unwrap_or(true) {
@@ -260,8 +402,10 @@ pub fn reset() {
             worker: s.worker,
             worker_idle: s.worker_idle,
             shadow: s.shadow,
+            power: s.power,
             ..Spec::new()
         };
+        s.sweep();
         *s = fresh;
     });
 }
@@ -274,13 +418,18 @@ pub fn stats() -> SpecStats {
         st.live_branches = s.engine.branches();
         st.quota_frames = s.engine.quota_used();
         st.arena_bytes = s.engine.arena_bytes();
+        st.pool_frames = s.frames.len() as u64;
         st
     })
     .unwrap_or_default()
 }
 
 fn with_spec<R>(f: impl FnOnce(&mut Spec) -> R) -> Option<R> {
-    SPEC.lock().as_mut().map(f)
+    let mut guard = SPEC.lock();
+    let s = guard.as_mut()?;
+    let r = f(s);
+    LIVE.store(s.engine.branches(), Ordering::Relaxed);
+    Some(r)
 }
 
 /// A domain ended: abort and free its branches, drop its queued work.
@@ -291,7 +440,7 @@ pub fn forget_domain(domain: u32) {
         s.jobs.retain(|j| j.domain != domain);
         s.parked.retain(|&(_, d, _)| d != domain);
         s.seen.remove(&domain);
-        s.engine.reap_finished();
+        s.sweep();
     });
 }
 
@@ -400,6 +549,7 @@ pub fn serve_stat(handle: u32, dir: Node, path: &str) -> Option<Result<Stat, Err
             Err(_) => None,
         };
         s.reap(id);
+        LIVE.store(s.engine.branches(), Ordering::Relaxed);
         let Some(result) = result else {
             s.stats.fell_back += 1;
             return Ok(None);
@@ -434,7 +584,9 @@ pub fn observe(op: OpKind, handle: u32, dir: Node, path: &str) {
         s.stats.traced += 1;
         if now.saturating_sub(s.last_refill) >= REFILL_NS {
             s.last_refill = now;
-            s.engine.refill(GovernorInputs::default());
+            let power = s.power;
+            s.engine.refill(power);
+            s.sweep();
         }
         let first = !s.seen.contains_key(&domain);
         if first {
@@ -490,6 +642,10 @@ fn remember(
 fn admit_predictions(s: &mut Spec, domain: u32, app: AppId, cap_generation: u64) {
     let mut preds = [Prediction::default(); TOP_K];
     let n = s.learner.predict(app, &mut preds);
+    if n > 0 && low_memory() {
+        s.stats.pressure_refused += 1;
+        return;
+    }
     for p in preds.iter().take(n) {
         let Some((OpKind::Stat, tpl)) = s.learner.model(app).and_then(|m| m.describe(p.node))
         else {
@@ -526,12 +682,22 @@ fn admit_predictions(s: &mut Spec, domain: u32, app: AppId, cap_generation: u64)
         let Ok(id) = admitted else {
             continue;
         };
-        s.serving = Some(domain);
-        if s.jobs.try_reserve(1).is_err() {
+        let frame = match arch::mm::speculative::alloc(DomainId(domain)) {
+            Ok(phys) if s.frames.try_reserve(1).is_ok() && s.jobs.try_reserve(1).is_ok() => {
+                Some(phys)
+            }
+            Ok(phys) => {
+                let _ = arch::mm::speculative::free(DomainId(domain), phys);
+                None
+            }
+            Err(_) => None,
+        };
+        let Some(phys) = frame else {
             let _ = s.engine.abort(id, AbortDetail::OutOfMemory);
-            let _ = s.engine.reap(id);
+            s.reap(id);
             continue;
-        }
+        };
+        s.frames.push((id, domain, phys));
         s.jobs.push_back(Job {
             id,
             domain,
@@ -540,6 +706,8 @@ fn admit_predictions(s: &mut Spec, domain: u32, app: AppId, cap_generation: u64)
             path: exact.path,
             args,
         });
+        // Only set while the worker has this domain's work queued.
+        s.serving = Some(domain);
     }
 }
 

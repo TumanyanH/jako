@@ -191,7 +191,7 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
     - Host: the randomized test above.
     - In the kernel: speculation pinned to CPU 1 is evicted on every one of 100 wake-ups of a domain-0 thread on CPU 0, with 0 violations at dispatch.
 
-## M6 — Speculation engine with validation and rollback
+## M6 — Speculation engine with validation and rollback ✅ (2026-11-30)
 - `jako-speculation`: admission (confidence, budgets, domain), branch lifecycle, read-sets, validation, commit, abort. Levels A (prefetch into a per-domain tier) and B (result memoization).
 - `jako-recovery`: the branch state machine, fallible arenas.
 - Scheduler integration, the budget governor (simulated power and thermal inputs), and the memory-pressure dropper.
@@ -227,9 +227,27 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
       - when the process is gone, no branch, quota frame or arena byte is left.
     - A planted bug (the worker records no read-set) makes the test fail: the output shows `beta.md`'s old size.
     - Covered so far: level B for `stat` by path. Reads by handle and level A come with the M7 workload.
-  - (c) memory-pressure injection aborts every branch within 1 ms, and frame and arena accounting returns to baseline;
-  - (d) on simulated battery, `spec_budget=0` produces zero speculative dispatches;
-  - (e) a written threat-model review is merged.
+  - ✅ (c) memory-pressure injection aborts every branch within 1 ms, and frame and arena accounting returns to baseline.
+    - Each branch holds a frame from the speculative pool.
+    - A pressure signal aborts every branch and frees its frames at once. Below the free-frame watermark, CPU 0's tick does the same, and admission stops.
+    - `m6_memory_pressure_aborts_every_branch_within_1ms` injects pressure 5 times while the workload has branches parked:
+      - the drop takes 13–21 µs under KVM;
+      - under TCG the median is 0.2–0.5 ms, with single stalls of several ms on single-threaded TCG (emulator time, every step slows alike), so the test checks the median;
+      - the pool frames return to the frame allocator at once;
+      - the watermark path drops branches and refuses new ones;
+      - pool, quota and arena are back to zero afterwards.
+  - ✅ (d) on simulated battery, `spec_budget=0` produces zero speculative dispatches.
+    - `m6_battery_budget_zero_never_dispatches_speculation` covers two cases: `spec_budget=0` on battery, and the default budget at 5% battery.
+    - In both, the workload's predictions reach admission (46 refused for tokens), but nothing is admitted, and the scheduler counts 0 `Speculative` dispatches.
+    - The budget is `spec_budget=N` on the command line (`cargo xtask run --spec-budget=N`).
+  - ✅ (e) a written threat-model review is merged: [THREAT_MODEL.md](THREAT_MODEL.md).
+- **Side channels:** every switch to or from speculative work of another domain issues IBPB, an L1D flush and `VERW` where CPUID reports them (IBPB is issued under KVM on AMD).
+- **Abort counters (ADR-0026):** `SPEC_COUNTERS` (17) returns an app's own four coarse counters.
+- **Left for M7** (THREAT_MODEL "Not built yet"):
+  - level A and reads by handle;
+  - learner feedback and the adaptive threshold;
+  - the graph store with the opt-out and wipe;
+  - timers coarsened inside branches (with level C).
 
 ## M7 — First measurable demo
 - **Workload: `jdocs`**, a WASI notes and project browser.

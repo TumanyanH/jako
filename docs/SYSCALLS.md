@@ -58,6 +58,7 @@ A directory handle grants **only its subtree**. A leading `/` in a path means th
 | 14 | `ARGS` | ptr, len | full length | Copies the argument string (UTF-8, space-separated). |
 | 15 | `UNLINK` | dir, path_ptr, path_len | 0 | Needs `READ` and `WRITE` on `dir`. Removes a file or an empty directory (otherwise `NotEmpty`). The initramfs and the `/tmp` mount point give `ReadOnly`. |
 | 16 | `SLEEP` | nanoseconds | 0 | Blocks for at least that long, rounded up to the 1 ms tick. |
+| 17 | `SPEC_COUNTERS` | out_ptr | 0 | Writes the caller's speculation abort counters (ADR-0026): four u64, by class: stale, mismatch, budget, policy. Nothing finer is visible. |
 
 ## Wire structures (little-endian)
 

@@ -5,13 +5,14 @@
 
 Its one goal is to cut *perceived interactive latency*. While the machine is idle, Jako predicts what an application will do next. It then pre-computes or pre-fetches that work inside isolated copy-on-write sandboxes. When a prediction turns out right, the precomputed result is committed and the app gets its answer immediately. When it turns out wrong, the work is discarded and nothing reaches disk, the network, or any other external state.
 
-> **Status: pre-alpha.** Milestones M0–M4 are done:
-> - the kernel boots under Limine in QEMU (BIOS and UEFI);
+> **Status: pre-alpha.** Milestones M0–M6 are done:
+> - the kernel boots under Limine in QEMU (BIOS and UEFI), on 1 or more CPUs (SMP, with core scheduling for trust domains);
 > - it runs ring-3 processes with preemptive four-class scheduling, copy-on-write and capability-checked syscalls;
-> - it runs **WASI WebAssembly apps**: ordinary Rust `std` programs, interpreted by wasmi inside a ring-3 runtime, with files from a read-only initramfs;
-> - the **learner** predicts the next file operation of real programs on the host. On traces of nvim, sh, make and git, it ranks the actual next operation in its top 3 90–97% of the time ([`docs/results/M4.md`](docs/results/M4.md)).
+> - it runs **WASI WebAssembly apps**: ordinary Rust `std` programs, interpreted by wasmi inside a ring-3 runtime, with a read-only initramfs and a writable `/tmp`;
+> - the **learner** predicts the next file operation of real programs. On traces of nvim, sh, make and git, it ranks the actual next operation in its top 3 90–97% of the time ([`docs/results/M4.md`](docs/results/M4.md));
+> - the kernel **speculates**: it computes predicted `stat` calls ahead of time, validates them against versioned read-sets, and serves them only when they are byte-identical to a fresh call. On the M6 workload, 79 of 108 calls are served that way, and the output matches `spec=off` exactly.
 >
-> Nothing is speculated yet; that starts at M5–M6. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+> Measuring the latency benefit honestly is M7. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 Jako is meant as a **base kernel** that others build distributions on, the way Linux relates to its distros. A user interface is out of scope for now, but the architecture is designed so it won't block one later.
 
@@ -37,6 +38,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Milestones M0–M8, each with a "done when" test |
 | [`docs/results/`](docs/results/) | Measured results per milestone (M4: learner accuracy) |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision log, both decided and open |
+| [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) | Threat-model review of speculation (M6): threats, mitigations, evidence, gaps |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | DCO sign-off, coding style, SPDX headers, `unsafe` rules |
 
 ## Repository layout
@@ -109,9 +111,10 @@ cargo xtask run --gdb                                # paused, GDB stub on :1234
 | `--tests` | boot the `test-boot` kernel, which runs the in-kernel tests |
 | `--exit` | power QEMU off when the program ends; xtask exits 0 only if the program exited with 0 |
 | `--no-spec` | boot with speculation off (`spec=off`) |
+| `--spec-budget=N` | the speculation governor's budget per 10 ms period (`spec_budget=N`, default 1000; 0 admits nothing) |
 | `--release` | release-mode kernel |
 
-xtask passes the program to the kernel through the Limine `cmdline:` (`[jako.exit] [spec=off] [--] PROGRAM ARGS...`).
+xtask passes the program to the kernel through the Limine `cmdline:` (`[jako.exit] [spec=off] [spec_budget=N] [--] PROGRAM ARGS...`).
 
 Programs see a read-only `/` (the initramfs) and a writable, in-memory `/tmp`, which starts empty at each boot.
 

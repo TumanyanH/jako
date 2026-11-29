@@ -61,6 +61,7 @@ options:
   --exit       (run) power off when the program ends; the exit status is the
                program's (0 only if it exited with 0)
   --no-spec    (run) boot with speculation off (kernel `spec=off`)
+  --spec-budget=N  (run) governor budget per 10 ms period (kernel `spec_budget=N`)
 
 environment:
   JAKO_LIMINE_DIR  Limine binaries directory  (default: /usr/share/limine)
@@ -93,6 +94,8 @@ struct Opts {
     exit: bool,
     /// `run`: speculation off.
     no_spec: bool,
+    /// `run`: governor budget per period.
+    spec_budget: Option<u32>,
     /// `run`: the program and its arguments (after `--`).
     program: Vec<String>,
 }
@@ -106,6 +109,9 @@ impl Opts {
         }
         if self.no_spec {
             parts.push(String::from("spec=off"));
+        }
+        if let Some(b) = self.spec_budget {
+            parts.push(format!("spec_budget={b}"));
         }
         if !self.program.is_empty() {
             parts.push(String::from("--"));
@@ -141,6 +147,13 @@ fn main() -> ExitCode {
             "--" => opts.program = args.by_ref().collect(),
             a if a.starts_with("--smp=") => opts.smp = String::from(&a["--smp=".len()..]),
             a if a.starts_with("--mem=") => opts.mem = String::from(&a["--mem=".len()..]),
+            a if a.starts_with("--spec-budget=") => match a["--spec-budget=".len()..].parse() {
+                Ok(n) => opts.spec_budget = Some(n),
+                Err(_) => {
+                    eprintln!("xtask: bad --spec-budget value in `{a}`");
+                    return ExitCode::from(2);
+                }
+            },
             other => {
                 eprintln!("xtask: unknown option `{other}`\n\n{HELP}");
                 return ExitCode::from(2);

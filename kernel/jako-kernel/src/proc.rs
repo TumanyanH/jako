@@ -142,6 +142,11 @@ struct State {
     /// Dispatches after which a non-evicting CPU ran speculative work next
     /// to a sibling running another domain (must stay 0).
     core_violations: u64,
+    /// Per CPU: the class and domain of the last task dispatched there.
+    last_run: Vec<Option<(Class, u32)>>,
+    /// Switches that needed a domain barrier (to or from a speculative task
+    /// of another domain).
+    barriers: u64,
 }
 
 /// A scheduling decision for one CPU, carried out after the lock is released.
@@ -149,12 +154,25 @@ struct Decision {
     next: ThreadId,
     /// An SMT sibling that must leave its speculative task first.
     wait_for: Option<usize>,
+    /// Issue a domain barrier (IBPB, L1D flush) before switching.
+    barrier: bool,
 }
 
 impl State {
     /// Run the scheduler for `cpu` and account the dispatch.
     fn dispatch(&mut self, cpu: usize, keep_current: bool) -> Decision {
         let d = self.sched.schedule(cpu, keep_current);
+        let now = self.sched.current(cpu).map(|r| (r.class, r.dom));
+        let before = self.last_run.get(cpu).copied().flatten();
+        let speculative = |x: Option<(Class, u32)>| x.is_some_and(|(c, _)| c == Class::Speculative);
+        let domain = |x: Option<(Class, u32)>| x.map_or(KERNEL_DOMAIN, |(_, d)| d);
+        let barrier = (speculative(before) || speculative(now)) && domain(before) != domain(now);
+        if barrier {
+            self.barriers += 1;
+        }
+        if let Some(slot) = self.last_run.get_mut(cpu) {
+            *slot = now;
+        }
         let ticks = self.ticks;
         if let Some(p) = self.procs.get_mut(&d.id) {
             p.dispatches += 1;
@@ -174,6 +192,7 @@ impl State {
         Decision {
             next: d.id,
             wait_for: d.wait_for,
+            barrier,
         }
     }
 
@@ -204,6 +223,9 @@ impl State {
 /// Carry out a decision (interrupts disabled).
 fn run(d: Decision) {
     wait_for_sibling(d.wait_for);
+    if d.barrier {
+        arch::cpu::domain_barrier();
+    }
     let _ = arch::task::switch_to(d.next);
 }
 
@@ -272,6 +294,8 @@ pub fn init() -> Result<(), TaskError> {
         wake_pending: Vec::new(),
         ticks: 0,
         core_violations: 0,
+        last_run: alloc::vec![None; arch::smp::detected_cpus()],
+        barriers: 0,
     });
     arch::trap::set_hooks(arch::trap::Hooks {
         timer_tick: on_tick,
@@ -522,6 +546,12 @@ pub fn core_violations() -> u64 {
     with_state(|st| st.core_violations).unwrap_or(0)
 }
 
+/// Switches that needed a domain barrier so far.
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+pub fn domain_barriers() -> u64 {
+    with_state(|st| st.barriers).unwrap_or(0)
+}
+
 /// Inspect a process.
 pub fn with_process<R>(id: ThreadId, f: impl FnOnce(&Process) -> R) -> Option<R> {
     STATE
@@ -692,6 +722,9 @@ pub fn exit_current(reason: ExitReason) -> ! {
     match d {
         Some(d) => {
             wait_for_sibling(d.wait_for);
+            if d.barrier {
+                arch::cpu::domain_barrier();
+            }
             arch::task::exit_current(d.next)
         }
         None => panic!("process exit before proc::init"),
@@ -701,6 +734,9 @@ pub fn exit_current(reason: ExitReason) -> ! {
 /// Timer hook (interrupt context, IF=0), on every CPU.
 fn on_tick() {
     let cpu = arch::smp::cpu_index();
+    if cpu == 0 {
+        crate::spec::on_tick();
+    }
     let me = arch::task::current();
     let (d, kick) = with_state(|st| {
         let mut woke = false;

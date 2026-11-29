@@ -62,10 +62,14 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         Err(e) => println!("jako: no initramfs: {e:?}"),
     }
     let spec_on = spec_enabled(arch::boot::cmdline());
-    if let Err(e) = spec::init(spec_on) {
+    let budget = spec_budget(arch::boot::cmdline());
+    if let Err(e) = spec::init(spec_on, budget) {
         panic!("speculation init failed: {e:?}");
     }
-    println!("jako: speculation {}", if spec_on { "on" } else { "off" });
+    println!(
+        "jako: speculation {}, budget {budget}",
+        if spec_on { "on" } else { "off" }
+    );
     let cpus = proc::start_cpus();
     print!("jako: {cpus} CPU(s) online");
     for cpu in 0..cpus {
@@ -130,11 +134,21 @@ fn print_spec_stats() {
     );
 }
 
+/// The governor budget per period: `spec_budget=N` before `--` (default
+/// 1000).
+fn spec_budget(line: &str) -> u32 {
+    line.split_whitespace()
+        .take_while(|w| *w != "--")
+        .find_map(|w| w.strip_prefix("spec_budget=")?.parse().ok())
+        .unwrap_or(1_000)
+}
+
 /// The first program when the command line names none.
 #[cfg(not(feature = "test-boot"))]
 const DEFAULT_PROGRAM: &str = "/bin/hello.wasm";
 
-/// The kernel command line: `[jako.exit] [spec=on|off] [--] [PROGRAM ARGS...]`.
+/// The kernel command line:
+/// `[jako.exit] [spec=on|off] [spec_budget=N] [--] [PROGRAM ARGS...]`.
 ///
 /// - `PROGRAM` is a path in the initramfs. A `.wasm` module runs under
 ///   `/sbin/wasmrt`; anything else is loaded as a native ELF.
@@ -156,6 +170,7 @@ fn parse_cmdline(line: &str) -> Cmdline<'_> {
         match word {
             "jako.exit" => exit = true,
             "spec=on" | "spec=off" => {}
+            w if w.starts_with("spec_budget=") => {}
             "--" => {
                 rest = tail.trim_start();
                 break;

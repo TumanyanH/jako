@@ -28,6 +28,16 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Capability generation:** every `close` bumps the handle table's generation, so a branch parked before a `close` aborts as `CapRevoked`. That is conservative: it costs hits, never correctness.
 - **Eviction:** a domain's branches are aborted and freed when its process exits or is killed. When the engine is full, the oldest parked branch is dropped.
 - **Shadow check:** a test switch recomputes every committed result under the same lock and counts mismatches. The M6 (b) test requires zero.
+- **Memory (M6 c):**
+  - Each branch holds one frame from the speculative pool, next to its engine arena, and frees it when reaped.
+  - `spec::memory_pressure()` aborts and frees every branch synchronously. It is callable from interrupts.
+  - CPU 0's tick polls a free-frame watermark (default 1024 frames) and calls it. Below the watermark, nothing is admitted.
+  - A signal, not only a poll, so the bound is the drop's own work (microseconds), not the tick period.
+- **Budget and power (M6 d):** `spec_budget=N` sets the governor's base allowance per 10 ms period. Power and thermal inputs are simulated (`spec::set_power`) until there are ACPI drivers.
+- **Domain barriers:**
+  - The scheduler remembers each CPU's last class and domain. A switch to or from a `Speculative` task of a different domain issues IBPB, an L1D flush and `VERW`, each only if CPUID reports it.
+  - IBPB is detected on both Intel (leaf 7) and AMD (`0x80000008`).
+  - Coarse timers inside branches are not needed yet, because no branch runs app code (THREAT_MODEL.md).
 - **Alternatives:**
   - a worker per domain: more threads, and no simpler, because the scheduler already handles domains;
   - speculating inside the app's own syscall, before it returns: no latency is hidden, and it lengthens the real call.

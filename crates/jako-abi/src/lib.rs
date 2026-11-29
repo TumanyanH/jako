@@ -51,6 +51,9 @@ pub mod sys {
     /// `sleep(ns) -> 0`: block for at least `ns` nanoseconds (rounded up to
     /// the 1 ms scheduler tick).
     pub const SLEEP: u64 = 16;
+    /// `spec_counters(out_ptr) -> 0`: the caller's coarse abort counters
+    /// (ADR-0026), four u64: stale, mismatch, budget, policy.
+    pub const SPEC_COUNTERS: u64 = 17;
 }
 
 /// Handles every new process starts with.

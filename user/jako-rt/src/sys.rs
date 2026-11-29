@@ -97,6 +97,18 @@ pub fn unlink(dir: Handle, path: &str) -> Result<(), Errno> {
     .map(|_| ())
 }
 
+/// The caller's speculation abort counters (ADR-0026): stale, mismatch,
+/// budget, policy.
+pub fn spec_counters() -> Result<[u64; 4], Errno> {
+    let mut out = [0u8; 32];
+    call(sys::SPEC_COUNTERS, out.as_mut_ptr() as u64, 0, 0, 0)?;
+    let mut c = [0u64; 4];
+    for (v, b) in c.iter_mut().zip(out.as_chunks::<8>().0) {
+        *v = u64::from_le_bytes(*b);
+    }
+    Ok(c)
+}
+
 /// Block for at least `ns` nanoseconds.
 pub fn sleep(ns: u64) -> Result<(), Errno> {
     call(sys::SLEEP, ns, 0, 0, 0).map(|_| ())
