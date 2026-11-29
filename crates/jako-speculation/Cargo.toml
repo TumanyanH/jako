@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-speculation"
+description = "Speculation engine: branch admission, copy-on-write sandboxes, read-set validation, commit and rollback."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

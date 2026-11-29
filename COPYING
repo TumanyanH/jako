@@ -1,0 +1,27 @@
+The Jako kernel is provided under the terms of the GNU General Public
+License version 2 only (GPL-2.0-only), with the explicit syscall exception
+described in LICENSES/exceptions/Jako-syscall-note.
+
+    SPDX-License-Identifier: GPL-2.0-only
+
+The full GPL-2.0 text is in LICENSE (also LICENSES/preferred/GPL-2.0-only).
+
+The syscall note says that user-space programs using Jako system calls and
+the intent/hint API through the normal interfaces are not derivative works
+of the kernel. Its text is in LICENSES/exceptions/Jako-syscall-note.
+
+Some crates are licensed differently. Each one says so in its Cargo.toml and
+in the SPDX header of every file:
+
+  crates/jako-abi         MIT OR Apache-2.0   (kernel/user ABI types)
+  crates/jako-intent-api  MIT OR Apache-2.0   (app-facing SDK)
+
+Their license texts are in LICENSES/permissive/ and in each crate directory
+(LICENSE-MIT, LICENSE-APACHE). Applications may link these crates under any
+license.
+
+Every source file MUST start with an SPDX-License-Identifier line. If a
+file's header and this summary disagree, the file's header wins for that
+file. The header must still be one of the licenses listed here.
+
+This summary is not legal advice. The license texts are authoritative.

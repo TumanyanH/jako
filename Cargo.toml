@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[workspace]
+resolver = "3"
+members = [
+    "kernel/jako-kernel",
+    "kernel/jako-hal",
+    "kernel/jako-arch-x86_64",
+    "crates/jako-abi",
+    "crates/jako-intent-graph",
+    "crates/jako-learner",
+    "crates/jako-analyzer",
+    "crates/jako-speculation",
+    "crates/jako-recovery",
+    "crates/jako-wasm",
+    "crates/jako-intent-api",
+    "tools/jako-trace-harness",
+    "xtask",
+]
+# Plain `cargo build` / `cargo test` on the host builds only the portable crates
+# and xtask. Bare-metal crates are built by `cargo xtask build` with
+# `--target x86_64-unknown-none`; the Linux-only harness is built explicitly.
+default-members = [
+    "kernel/jako-hal",
+    "crates/jako-abi",
+    "crates/jako-intent-graph",
+    "crates/jako-learner",
+    "crates/jako-analyzer",
+    "crates/jako-speculation",
+    "crates/jako-recovery",
+    "crates/jako-wasm",
+    "crates/jako-intent-api",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+repository = "https://example.invalid/jako"  # placeholder until a public repo exists
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+# panic = "abort" everywhere. Cargo ignores this for the `test` and `bench`
+# profiles, so host `cargo test` still works.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true

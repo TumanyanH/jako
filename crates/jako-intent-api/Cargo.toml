@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "jako-intent-api"
+description = "App-facing SDK for the Jako intent/hint API (declare intents, mark speculation-safe work, query predictions)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

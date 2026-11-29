@@ -1,0 +1,110 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+# Architecture Decision Log
+
+Format: each entry has a status (**Decided** or **Open**), a context, the decision or recommendation, and the alternatives. Decided entries change only through a new ADR that supersedes them.
+
+---
+
+## Decided
+
+### ADR-0001 — Kernel license: GPL-2.0-only with the Jako syscall note
+- **Status:** Decided (2026-11-29).
+- **Decision:** The kernel and all kernel-side crates are `GPL-2.0-only`, like Linux. A syscall note (`LICENSES/exceptions/Jako-syscall-note`) states that user-space programs using Jako system calls and the intent/hint API through the normal interfaces are not derivative works of the kernel. Every source file carries an SPDX header.
+- **Consequence:** Dependencies must be GPL-2.0-compatible. Apache-2.0-*only* crates are not compatible. This is enforced with `cargo-deny` from M0.
+
+### ADR-0002 — Kernel style: framekernel
+- **Status:** Decided (2026-11-29).
+- **Decision:** All OS services live in one kernel address space as safe Rust. `unsafe` is confined to `jako-arch-*` crates behind the safe `jako-hal` traits. Apps run in ring 3. See ARCHITECTURE §2.
+- **Alternatives:**
+  - Monolithic: no structural limit on `unsafe`.
+  - Microkernel (seL4/Redox): snapshot and validation would cross servers, and IPC sits on the hot path.
+  - Theseus-style single privilege level: too radical for a base kernel.
+
+### ADR-0003 — SDK and ABI license: `MIT OR Apache-2.0`
+- **Status:** Decided (2026-11-29).
+- **Decision:** `jako-intent-api` and `jako-abi` are dual-licensed `MIT OR Apache-2.0`, so apps under any license can link them. Apache-2.0 provides a patent grant, and the MIT option keeps them usable from GPL-2.0-only code, including the kernel itself.
+- **Alternatives considered:**
+  - GPL-2.0-only: every app would have to be GPL.
+  - GPL-2.0 with a linking exception: workable, but more complex, and the syscall note alone does not cover SDK code compiled into the app.
+  - LGPL-2.1: WASM apps link statically, so they would have to ship relinkable objects, which is a poor fit for Rust.
+
+### ADR-0004 — Toolchain: pinned stable Rust (1.100.0)
+- **Status:** Decided (2026-11-29).
+- **Decision:** `rust-toolchain.toml` pins `1.100.0` with `rust-src`, `llvm-tools` and the `x86_64-unknown-none` target. The rules that follow from this:
+  - interrupt stubs use stable naked functions, not `abi_x86_interrupt`;
+  - fallible allocation uses `try_reserve` plus our own arenas, not `allocator_api`;
+  - no `build-std` (`x86_64-unknown-none` ships a prebuilt `core`/`alloc`).
+- **Revisit if:** a needed feature is nightly-only. Switching would take a new ADR pinning a dated nightly.
+
+### ADR-0005 — Host prototype harness: `tools/jako-trace-harness` (aya eBPF)
+- **Status:** Decided (2026-11-29).
+- **Decision:** A Linux-only tool that records real-app syscall traces with eBPF (`aya`) and feeds `jako-learner`. It is excluded from `default-members`, the portable crates do not depend on it, and it is targeted at M4. Recorded fixtures must have personal paths scrubbed before they are committed.
+
+### ADR-0006 — Limine: system Limine 12.x, `limine` crate `=0.5.0`, base revision 3
+- **Status:** Decided (2026-11-29, during M0). This replaces the earlier plan to download a release in xtask (formerly OPEN-06).
+- **Decision:**
+  - xtask uses the Limine binaries installed on the host (`/usr/share/limine`, overridable with `JAKO_LIMINE_DIR` / `JAKO_LIMINE`) and refuses any major version other than 12.
+  - The kernel uses the `limine` crate pinned to `=0.5.0`, because `0.6.x` needs a nightly feature (`ptr_metadata`), which conflicts with ADR-0004.
+  - 0.5.0 speaks base revision 3, which Limine 12.9.4 accepts.
+- **Revisit:**
+  - when 0.6+ builds on stable;
+  - when reproducible CI needs a pinned download (xtask would then fetch a release and check its hash).
+
+### ADR-0007 — Nightly Rust allowed only for the eBPF part of `jako-trace-harness`
+- **Status:** Decided (2026-11-29).
+- **Decision:** aya's eBPF programs only build with nightly (`build-std` for the bpf target). That nightly use is confined to the harness's eBPF sub-crate, when it lands in M4. The kernel, portable crates, xtask and the harness's user-space part stay on the pinned stable toolchain (ADR-0004).
+
+### ADR-0008 — Kernel entry through an `entry_point!` macro in the frame layer
+- **Status:** Decided (2026-11-29, during M0).
+- **Decision:** In edition 2024, exporting `_start` needs `#[unsafe(no_mangle)]`, which `jako-kernel`'s `#![forbid(unsafe_code)]` rejects. `jako-arch-x86_64` therefore provides `entry_point!(kernel_main)`. The macro defines `_start`, runs the early boot (console, protocol checks) and calls the safe `fn(BootInfo) -> !`. This mirrors Asterinas's `#[ostd::main]`.
+
+---
+
+## Open (each has a recommendation)
+
+### OPEN-01 — WASM engine
+- **Recommendation:** start with **`wasmi`**, an interpreter. It is `no_std`, has built-in fuel metering, and is simple, which makes slice execution and instance snapshotting easy. It is dual `MIT OR Apache-2.0`, so it is GPL-compatible. Move to a faster engine once correctness is established.
+- **Alternatives:**
+  - Wasmtime with Pulley or Cranelift. `no_std` support exists but depends on a custom platform layer, and it is large and Apache-2.0 WITH LLVM-exception. *License check required: the LLVM exception may not cure the incompatibility between Apache-2.0 and GPL-2.0-only.*
+  - Writing our own interpreter: too much work.
+  - `wasm3`: C, so unsafe FFI.
+
+### OPEN-02 — Own frame layer vs. reusing Asterinas OSTD
+- **Recommendation:** write our **own small frame layer**, inspired by OSTD's API design. COW snapshots, speculative frame pools and version counters need control at the lowest level, and the build should stay plain `cargo` with stable Rust.
+- **Alternative:** build on OSTD (MPL-2.0, which is GPL-compatible). That saves months of boot, paging and interrupt work, but brings in a nightly toolchain, the OSDK build tool, and an API we don't control.
+
+### OPEN-03 — Where the analyzer runs
+- **Recommendation:** a privileged **user-space WASM service**. `jako-analyzer` compiled to wasm32, and the kernel only consumes a structurally validated manifest. The reason is that parsing untrusted modules should not happen in ring 0.
+- **Alternative:** in the kernel, which is simpler early on but puts the parser in the TCB.
+
+### OPEN-04 — Where the learner runs
+- **Recommendation:** **online, in the kernel**, which keeps hot-path updates and predictions cheap and bounded. Persistence goes through a per-user store service.
+- **Alternative:** fully user-space, which means an IPC round trip on every prediction.
+
+### OPEN-05 — Trace and graph persistence format
+- **Recommendation:** a versioned, length-prefixed binary format with a checksum, defined in `jako-intent-graph`, which can be decoded with bounded allocations.
+- **Alternatives:** `postcard` (serde), CBOR.
+
+
+### OPEN-07 — Default speculative memory cap
+- **Recommendation:** **32 MB** default, configurable between 16 and 64 MB, with per-domain quotas of 50% of the cap. These numbers are to be tuned in M7.
+
+### OPEN-08 — Ring-0 WASM (software isolation)
+- **Recommendation:** **not for now.** Ring 3 with hardware isolation (ADR-0002). Revisit after M7 if the cost of crossing between user and kernel space dominates.
+
+### OPEN-09 — Syscall ABI shape
+- **Recommendation:** plain synchronous syscalls first, with an io_uring-style batched submission ring considered after M7.
+- **Alternative:** ring-first. That gives better throughput, but brings a large attack surface and makes speculation harder to reason about.
+
+### OPEN-10 — Trust-domain granularity
+- **Recommendation:** `(user, app id)` now, with a reserved `label` field for later per-window or per-document domains once there is a UI.
+
+### OPEN-11 — Physical frame allocator
+- **Recommendation:** a buddy allocator with per-frame metadata (refcount, owner pool).
+- **Alternative:** a bitmap allocator. It is simpler for M1, but its O(n) search makes it slow for large allocations.
+
+### OPEN-12 — Default confidence threshold and adaptation
+- **Recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.
+
+### OPEN-13 — Repository hosting and CI
+- **Open:** where the public repository and CI live. `repository` in `Cargo.toml` is a placeholder.

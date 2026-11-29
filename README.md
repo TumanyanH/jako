@@ -1,0 +1,71 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+# Jako
+
+**Jako is an intent-driven, speculative-execution operating system kernel written in Rust.**
+
+Its one goal is to cut *perceived interactive latency*. While the machine is idle, Jako predicts what an application will do next. It then pre-computes or pre-fetches that work inside isolated copy-on-write sandboxes. When a prediction turns out right, the precomputed result is committed and the app gets its answer immediately. When it turns out wrong, the work is discarded and nothing reaches disk, the network, or any other external state.
+
+> **Status: pre-alpha.** Milestone M0 is done: the kernel boots under Limine in QEMU (BIOS and UEFI) and prints `Jako` over serial. Nothing else exists yet. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+Jako is meant as a **base kernel** that others build distributions on, the way Linux relates to its distros. A user interface is out of scope for now, but the architecture is designed so it won't block one later.
+
+## How it works (one paragraph)
+
+Apps ship as **WebAssembly** with a WASI-style syscall interface.
+- At install time, an **analyzer** finds every syscall site. It classifies each one as pure, read-only, volatile, or effectful, and extracts *program slices*: the minimal code that computes a syscall's arguments.
+- At runtime, a **learner** traces syscalls per process, keyed by trigger events. From those traces it builds small probabilistic **intent graphs** (counters and Markov chains, KB to a few MB, no neural models in the kernel).
+- When a core is idle and the power budget allows, the **speculation engine** runs confident, non-effectful predictions in a COW sandbox, under an attenuated capability set and a hard memory cap.
+- When the app makes the real request, Jako validates the branch's **read-set**. If nothing it read has changed, the result is committed. Otherwise the branch is rolled back.
+
+Effectful operations (writes, network, IPC to other apps) are **never** executed speculatively.
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full design.
+
+## Documents
+
+| Document | What it covers |
+|---|---|
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Subsystems, data flow, commit protocol, the definition of "effectful", the security model, risks |
+| [`docs/INTENT_API.md`](docs/INTENT_API.md) | First draft of the optional app-facing intent/hint API |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Milestones M0–M7, each with a "done when" test |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | Architecture decision log, both decided and open |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | DCO sign-off, coding style, SPDX headers, `unsafe` rules |
+
+## Repository layout
+
+```
+kernel/   jako-kernel (bin), jako-hal (safe traits), jako-arch-x86_64 (the only unsafe crate)
+crates/   portable no_std crates, host-testable: abi, intent-graph, learner, analyzer,
+          speculation, recovery, wasm, intent-api
+tools/    jako-trace-harness: Linux eBPF (aya) tracer for validating the learner on real apps
+xtask/    build automation (cargo xtask ...)
+docs/     design documents
+LICENSES/ license texts and the Jako syscall note
+```
+
+## Building
+
+```sh
+cargo xtask build        # kernel for x86_64-unknown-none  (--release optional)
+cargo xtask iso          # hybrid BIOS+UEFI ISO in build/jako.iso
+cargo xtask run          # boot in QEMU, serial on stdio; --uefi for OVMF; Ctrl-A X quits
+cargo xtask test-boot    # headless boot test under BIOS and UEFI
+cargo xtask test-host    # cargo test on the portable crates
+cargo xtask spdx-check   # SPDX header + per-path license check
+cargo xtask ci           # all of the above plus fmt, clippy -D warnings, cargo-deny
+```
+
+Host requirements:
+- the Rust toolchain pinned in `rust-toolchain.toml` (stable). Rustup installs it automatically along with the `x86_64-unknown-none` target, `rust-src` and `llvm-tools`;
+- `qemu-system-x86_64`;
+- `xorriso`;
+- Limine 12.x (`/usr/share/limine`, or set `JAKO_LIMINE_DIR`);
+- OVMF (`/usr/share/edk2/x64`, or set `JAKO_OVMF_DIR`), for UEFI boots;
+- `cargo-deny`.
+
+## License
+
+- **The Jako kernel** is licensed under the **GNU General Public License, version 2 only** (`GPL-2.0-only`), like Linux. See [`LICENSE`](LICENSE) and [`COPYING`](COPYING).
+- **Syscall note.** User-space programs that use Jako's system calls and intent/hint API through the normal interfaces are **not** derivative works of the kernel. See [`LICENSES/exceptions/Jako-syscall-note`](LICENSES/exceptions/Jako-syscall-note).
+- **App-facing crates.** `jako-abi` (the kernel/user ABI) and `jako-intent-api` (the SDK) are licensed `MIT OR Apache-2.0`, so any application, proprietary or GPL, can link them. See [ADR-0003](docs/DECISIONS.md).
+- Every source file carries an `SPDX-License-Identifier` header.

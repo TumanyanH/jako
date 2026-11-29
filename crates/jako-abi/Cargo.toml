@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "jako-abi"
+description = "Stable kernel/user ABI: syscall numbers, error codes, handle and rights types shared by kernel and apps."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-intent-graph"
+description = "Probabilistic intent graphs: DAG nodes, operation templates, edge probabilities and compact serialization."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

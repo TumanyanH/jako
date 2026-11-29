@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-trace-harness"
+description = "Linux host prototype harness: eBPF (aya) syscall tracing that feeds jako-learner with real-app traces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

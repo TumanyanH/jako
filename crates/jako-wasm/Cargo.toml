@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-wasm"
+description = "WebAssembly runtime adapter: engine wrapper with fuel metering and snapshot-able instances."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,120 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+# Jako Roadmap
+
+Every milestone has a **"done when"** test. A milestone counts as complete only when its test is automated and passes in CI (`cargo xtask test-boot` for in-kernel tests, `cargo xtask test-host` for portable crates). Host tools needed from M0 on: `qemu-system-x86_64` and `xorriso`.
+
+## M0 — Workspace and first boot ✅ (2026-11-29)
+- Commands:
+  - `cargo xtask build` builds `jako-kernel` for `x86_64-unknown-none`. The linker script `kernel/jako-kernel/linker-x86_64.ld` is passed by `build.rs`;
+  - `cargo xtask iso` builds a hybrid BIOS+UEFI ISO with `xorriso` from the **system Limine 12.x**, after checking its version (ADR-0006);
+  - `cargo xtask run [--uefi]` boots it in QEMU with serial on stdio (Ctrl-A X quits).
+- `jako-arch-x86_64` owns `_start`, through the `entry_point!` macro. It brings up the COM1 serial port, checks the Limine base revision, and calls the safe `kernel_main(BootInfo)`.
+- Added in this milestone: `cargo xtask spdx-check` (also enforces which license each path uses), a `cargo-deny` license policy (`deny.toml`), and the `cargo xtask ci` gate. Hosted CI waits on OPEN-13.
+- **Done when:** `cargo xtask test-boot` boots headless under **both BIOS and UEFI (OVMF)**, and in each case:
+  - the serial log contains the line `Jako`;
+  - the kernel writes the success code to isa-debug-exit, so QEMU exits with status 33;
+  - xtask exits 0 within 10 s per boot.
+
+  A kernel panic makes QEMU exit with status 35, and the test fails.
+
+## M1 — Memory, heap, interrupts, timer
+- Physical frame allocator from the Limine memory map; kernel page tables (HHDM); a slab heap backing `alloc`.
+- GDT/TSS (with an IST for double faults), IDT, exception handlers, LAPIC and IOAPIC.
+- TSC calibration and a LAPIC timer tick.
+- An in-kernel test runner reports over serial.
+- **Done when:** in-kernel tests pass. They cover:
+  - (a) `Vec` and `Box` allocation and freeing, with heap stats back at baseline;
+  - (b) a deliberate `int3` is caught and execution resumes;
+  - (c) a deliberate page fault on an unmapped address is reported with the right CR2;
+  - (d) a stack overflow lands on the double-fault IST, not a triple fault;
+  - (e) 1 kHz timer ticks counted over 1 s of TSC time, within ±5%.
+
+## M2 — Processes, scheduler, copy-on-write
+- Address spaces, ring-3 entry and exit, a minimal syscall entry (`syscall`/`sysret`), and capability handle tables.
+- Scheduler with the `Interactive`, `Normal`, `Background` and `Speculative` classes.
+- COW fork and snapshot using a software PTE bit and per-frame refcounts. A speculative frame pool with a hard cap.
+- **Done when:** in-kernel tests pass. They cover:
+  - (a) two ring-3 processes are preempted round-robin, and both make progress;
+  - (b) COW: the parent writes after `snapshot()`, the snapshot still reads the old bytes, and once both are dropped every frame refcount is back at baseline;
+  - (c) a scheduler trace assertion: a `Speculative` task is never dispatched while a `Normal` task is runnable on that core;
+  - (d) speculative pool exhaustion returns `Err(OutOfQuota)`, without a panic.
+
+## M3 — WASM runtime and syscall interface
+- `jako-wasm` wraps the chosen engine (see DECISIONS: start with an interpreter), running as a ring-3 process.
+- `jako-abi` defines the initial syscall set and `Errno`.
+- A WASI-style subset is implemented: `fd_read`, `fd_write`, `path_open`, `fd_readdir`, `path_filestat_get`, `clock_time_get`, `random_get`, `proc_exit`.
+- A read-only initramfs (a simple archive) exists, and every VFS object carries a version counter.
+- **Done when:**
+  - (a) `hello.wasm` prints over serial;
+  - (b) `cat.wasm` reads a file from the initramfs and its output matches byte for byte;
+  - (c) an invalid path returns the documented `jako-abi` errno;
+  - (d) a fuel-exhausted instance is terminated cleanly.
+
+## M4 — Learner and intent graph (host-testable)
+- `jako-intent-graph`: graph types, bounded serialization.
+- `jako-learner`: path templating, episode segmentation, counters, first- and second-order Markov chains, decay, and memory caps.
+- `tools/jako-trace-harness` (Linux, aya eBPF) records real-app syscall traces into the learner's fixture format. Fixtures are stored with home-directory paths scrubbed.
+- **Done when:**
+  - `cargo test -p jako-intent-graph -p jako-learner` passes on Linux;
+  - on the recorded fixture corpus (at least 3 real apps, for example an editor, a file manager and a build tool), top-3 next-operation accuracy is reported and stays at or above the M4 baseline recorded in `docs/results/`;
+  - learner memory stays at or below its configured cap under a 10× replay stress test;
+  - the harness builds and records one trace on a stock Linux kernel (manual step, documented).
+
+## M5 — Install-time analyzer with slice extraction
+- `jako-analyzer`:
+  - `wasmparser`-based CFG and call graph;
+  - syscall-site discovery;
+  - effect classification (`Pure`/`ReadOnly`/`Volatile`/`Effectful`, conservative default);
+  - backward slicing of arguments, including path strings in linear memory where they can be proven;
+  - manifest emission keyed by module hash;
+  - a time budget with resumable refinement.
+- It runs as a user-space WASM service on Jako and as a library on the host.
+- **Done when:**
+  - (a) on a corpus of test modules, every syscall site is found, with zero misses against hand-labelled ground truth;
+  - (b) no site is classified *less* conservatively than its ground-truth label;
+  - (c) slices extracted for the fixtures' path arguments produce the same bytes as the real execution;
+  - (d) analysis stops within budget +10% and resumes to the same final manifest;
+  - (e) changing one byte of the module invalidates its manifest.
+
+## M6 — Speculation engine with validation and rollback
+- `jako-speculation`: admission (confidence, budgets, domain), branch lifecycle, read-sets, validation, commit, abort. Levels A (prefetch into a per-domain tier) and B (result memoization).
+- `jako-recovery`: the branch state machine, fallible arenas.
+- Scheduler integration, the budget governor (simulated power and thermal inputs), and the memory-pressure dropper.
+- Side-channel measures: one domain at a time, IBPB/L1D flush hooks, coarse timers in branches.
+- **Done when:**
+  - (a) host property tests: random interleavings of branch reads and concurrent writes; every branch whose read-set went stale aborts, and no valid branch is rejected without cause;
+  - (b) in-kernel, results committed for a scripted workload are byte-identical to the same workload with `spec=off`;
+  - (c) memory-pressure injection aborts every branch within 1 ms, and frame and arena accounting returns to baseline;
+  - (d) on simulated battery, `spec_budget=0` produces zero speculative dispatches;
+  - (e) a written threat-model review is merged.
+
+## M7 — First measurable demo
+- **Workload: `jdocs`**, a WASI notes and project browser.
+  - On **app start** it reads its config, lists the notes directory, opens the most recently used note, parses the markdown, and renders it to a text buffer.
+  - On each **"open next" key event** it opens a linked note and renders it.
+  - The corpus is 500 notes, 1–200 KB each.
+- **Setup:**
+  - QEMU, 4 vCPUs, 4 GB RAM;
+  - virtio-blk throttled to emulate slow media (for example 20 MB/s and 2 ms latency), with a cold cache per session;
+  - a second configuration with unthrottled, warm storage, to show honestly what happens on fast hardware.
+- **Runs:**
+  - speculation off vs. on;
+  - 100 scripted sessions that follow realistic link-following patterns;
+  - one randomized-input control, where predictions should mostly fail.
+- **Metrics** (reported in `docs/results/M7.md`):
+  - **Prediction hit rate:** precision = committed / speculated, and recall = requests served from speculation / all requests.
+  - **Latency saved:** trigger-to-first-render latency at p50 and p95, off vs. on, with the absolute difference and confidence intervals.
+  - **CPU wasted:** CPU-ms spent on aborted branches, and the waste ratio = wasted / (wasted + useful speculative CPU).
+  - **Power wasted:** estimated energy from speculative CPU time (QEMU has no meaningful power counters), cross-checked by running the same learner and predictor through `jako-trace-harness` on a Linux host with RAPL.
+  - **Memory:** the speculative pool high-water mark, which must stay under its cap.
+- **Done when:** `cargo xtask demo` reproduces all metrics from a clean checkout, and the report includes the randomized control and the fast-storage configuration. *The demo is "done" even if the gains are small. The point is honest measurement.*
+
+## Beyond M7 (unscheduled)
+- Level C branch adoption.
+- A persistent filesystem.
+- aarch64 and RISC-V arch crates.
+- A JIT engine.
+- ACPI power and thermal support.
+- A batched submission ring (an idea borrowed from io_uring).
+- An ELF runtime-learning path for native binaries.
+- UI foundations: an input stack and a compositor protocol.

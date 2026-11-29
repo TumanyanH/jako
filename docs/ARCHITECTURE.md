@@ -1,0 +1,383 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+# Jako Architecture
+
+Status: **draft v0.1 (planning)**. Every number in this document is a starting target, not a measurement. Numbers marked *(to measure)* must be validated before anyone relies on them.
+
+## 1. Goals and non-goals
+
+**Goal.** Minimize *perceived interactive latency*, meaning the time from a user-visible trigger (app start, key press, click) to the app's first useful output. Jako does this by doing likely-next work ahead of time, during idle periods, with no observable side effects when it guesses wrong.
+
+**Non-goals for the first release.**
+- A user interface or desktop.
+- POSIX compatibility. Native apps are WASM with a WASI-style interface. Native binaries get runtime learning only, with no static analysis.
+- Neural predictors in the kernel.
+- Speculating effectful operations. That will never be a goal.
+
+**Hard constraints.**
+- Must run well on 4–16 GB RAM.
+- Speculative memory is capped (default 32 MB, configurable 16–64 MB) with per-trust-domain quotas.
+- Speculation is governed by power and thermal limits.
+- Side-channel aware: one trust domain at a time.
+- Traces are private, local, per user, and capped in size.
+- x86_64 in QEMU comes first, with architecture-specific code isolated.
+- The analyzer, learner, speculation, and recovery crates are portable `no_std` and pass `cargo test` on a Linux host.
+
+## 2. Kernel style: framekernel
+
+We evaluated four styles.
+
+| | Monolithic (Linux) | Microkernel (seL4, Redox) | Framekernel (Asterinas) | Theseus |
+|---|---|---|---|---|
+| Address spaces for OS services | 1 | many | 1 | 1 (no user/kernel split) |
+| Where `unsafe` / TCB lives | everywhere | microkernel (small) | small frame layer | the compiler plus a small core |
+| Cost of snapshotting an app's world | cheap (objects are local) | expensive: state is spread across servers, so a distributed snapshot is needed | cheap | cheap |
+| Read-set validation cost | direct loads | IPC to each server | direct loads | direct loads |
+| Fault isolation between services | none | hardware | language (safe Rust) | language |
+| Maturity of model | very high | high | medium (Asterinas, USENIX ATC'25) | research (OSDI'20) |
+
+**Decision (ADR-0002): framekernel.**
+- Jako runs in a single kernel address space.
+- Every OS service (VM, scheduler, VFS, learner, speculation) is written in **safe Rust**: `#![forbid(unsafe_code)]`.
+- Those services sit on a small **frame layer**, `jako-arch-<arch>` behind the safe traits in `jako-hal`. That layer is the only code allowed to use `unsafe`.
+
+Reasons:
+1. Speculation needs to snapshot, version and validate many kernel objects on the latency-critical path. In a microkernel those objects are spread across servers, and every validation becomes IPC. Speculator (Nightingale et al., SOSP'05) needed explicit cross-process dependency tracking for exactly this reason.
+2. The "`unsafe` only in one small hardware layer" requirement *is* the framekernel definition.
+3. Portability: a new architecture means a new `jako-arch-*` crate that implements `jako-hal`.
+
+What we take from Theseus is its approach to state: rollback state is owned by explicit objects, never by hidden globals. We do not take its single-privilege-level design. **Apps run in ring 3 with hardware isolation.** Running WASM in ring 0 with software isolation (as Nebulet did) is faster but exposes the kernel to Spectre-class attacks from app code. It is recorded as a possible later option (see DECISIONS).
+
+Residual risk: language-based isolation does not stop a *logic* bug in one safe service from corrupting another's state. We mitigate this with small, explicit state machines (see §9) and with property tests on the host.
+
+## 3. Component map
+
+```mermaid
+flowchart TB
+  subgraph User["User space (ring 3)"]
+    APP["WASM app<br/>(optionally uses jako-intent-api)"]
+    ANA["Analyzer service<br/>(jako-analyzer compiled to wasm32)"]
+    STORE["Per-user trace store service"]
+  end
+  subgraph Kernel["Kernel (ring 0) — safe Rust"]
+    SYS["Syscall layer<br/>(jako-abi)"]
+    WASM["jako-wasm<br/>engine adapter"]
+    TR["Trace ring buffers"]
+    LRN["jako-learner"]
+    IG["jako-intent-graph"]
+    SPEC["jako-speculation"]
+    REC["jako-recovery"]
+    VM["VM / COW"]
+    SCHED["Scheduler<br/>(Speculative class)"]
+    GOV["Budget governor<br/>(power / thermal / memory)"]
+    CAP["Capability tables"]
+  end
+  subgraph Frame["Frame layer — the only unsafe code"]
+    HAL["jako-hal traits"]
+    ARCH["jako-arch-x86_64"]
+  end
+  APP --> SYS --> WASM
+  SYS --> TR --> LRN --> IG --> SPEC
+  ANA -- "intent manifest" --> SYS
+  SPEC --> VM & SCHED & CAP & REC
+  GOV --> SPEC
+  LRN <--> STORE
+  VM & SCHED --> HAL --> ARCH
+```
+
+### Crate list
+
+| Crate | Kind | Portable / host-testable | Notes |
+|---|---|---|---|
+| `jako-kernel` | bin | no | Entry point and wiring. Forbids `unsafe`. |
+| `jako-hal` | lib | yes | Safe traits: `PageTable`, `FrameAlloc`, `InterruptController`, `Timer`, `CpuLocal`, `UserContext`. |
+| `jako-arch-x86_64` | lib | no | Limine handoff, 4-level paging, GDT/TSS/IDT, LAPIC/IOAPIC, TSC/HPET, context switch, user entry. |
+| `jako-abi` | lib | yes | Syscall numbers, `Errno`, handles, rights. `MIT OR Apache-2.0`. |
+| `jako-intent-graph` | lib | yes | Graph types and serialization. |
+| `jako-learner` | lib | yes | Trace processing and predictors. |
+| `jako-analyzer` | lib | yes | Static WASM analysis. Also builds for wasm32. |
+| `jako-speculation` | lib | yes | Branch engine behind a `SnapshotProvider` trait, mocked on the host. |
+| `jako-recovery` | lib | yes | Errors, state machines, journals, fallible arenas. |
+| `jako-wasm` | lib | yes | Engine adapter (see DECISIONS: the WASM engine choice). |
+| `jako-intent-api` | lib | yes | App SDK. `MIT OR Apache-2.0`. |
+| `jako-trace-harness` | host bin | Linux only | eBPF tracer via `aya`. Validates the learner on real apps (ADR-0005). |
+| `xtask` | host bin | — | Build, ISO, QEMU, and checks. |
+
+Changes from the initial proposal:
+- **Added `jako-hal`**, for portability.
+- **Added `jako-abi`**, a stable, permissively licensed uapi analogue.
+- **Added `jako-wasm`**, to isolate the engine choice.
+- **Added `jako-trace-harness`.**
+- **No separate sandbox crate.** COW sandboxes are a kernel VM feature exposed to `jako-speculation` through a trait, which keeps the engine host-testable.
+
+## 4. End-to-end data flow
+
+```mermaid
+flowchart LR
+  I[Install / update] --> A[Analyze<br/>time-budgeted]
+  A --> M[(Intent manifest<br/>per module hash)]
+  A -. idle refinement .-> A
+  R[Run app] --> T[Trace syscalls<br/>keyed by trigger]
+  T --> L[Learn:<br/>templates, episodes,<br/>counters / Markov]
+  M --> G[(Intent graph)]
+  L --> G
+  G --> P[Predict<br/>next nodes + confidence]
+  P --> AD{Admit?<br/>confidence, budget,<br/>quota, domain}
+  AD -- no --> X[Skip]
+  AD -- yes --> S[Speculate in<br/>COW sandbox]
+  S --> W[Wait for real request]
+  W --> V{Validate<br/>read-set}
+  V -- valid --> C[Commit]
+  V -- stale / mismatch --> RB[Rollback / discard]
+  C --> L
+  RB --> L
+```
+
+1. **Install.** A module is identified by its content hash. The analyzer runs with a time budget (default 2 s *(to tune)*) and emits a partial manifest. While the machine is idle it keeps refining. On any module update the hash changes and the manifest is regenerated. Stale manifests are never used.
+2. **Learn.** Every syscall from a traced process is pushed into a per-CPU ring buffer as `(pid, trigger_id, syscall, normalized args, result class, timestamp)`. The learner drains the buffer off the hot path.
+3. **Predict.** On a trigger (app start, input event, syscall completion), the predictor walks the intent graph and proposes candidate nodes with a confidence.
+4. **Admit.** A candidate is admitted only if all of these hold:
+   - its confidence is at or above the threshold (default 0.6, adaptive *(to tune)*);
+   - it is speculable (not effectful);
+   - the CPU-token, memory and power budgets allow it;
+   - its trust domain is the one currently allowed to speculate.
+5. **Speculate.** The candidate runs in a branch, which gets a COW sandbox, an attenuated capability set, a fuel budget, and an arena on quota frames.
+6. **Validate and commit, or roll back.** See §6.
+
+## 5. Speculation levels
+
+Jako stages speculation by how much state a commit adopts.
+
+| Level | What runs ahead | What is committed | Prior work | Milestone |
+|---|---|---|---|---|
+| **A. Prefetch** | Pure lookups: `stat`, `readdir`, path resolution, file page reads | Warm cache entries, promoted from the per-domain speculative tier into the shared caches | SpecHint (Chang & Gibson, OSDI'99) | M6 |
+| **B. Result memoization** | Slices and pure syscall results | Stored results handed back when the app issues the matching syscall | Speculative precomputation / p-slices (Collins et al., ISCA'01; Zilles & Sohi) | M6 |
+| **C. Branch adoption** | A COW fork of the whole WASM instance, run ahead on a predicted input | The entire branch state replaces the app's state | Speculator (SOSP'05) | post-M7 stretch |
+
+Level A gives little benefit when caches are already hot and needs the least machinery. Level C has the largest potential and the highest risk, and it may never pay off (see §12).
+
+## 6. Commit protocol (read-set validation)
+
+Jako uses optimistic concurrency control (Kung & Robinson, 1981) applied to kernel objects.
+
+- **Object versions.** Every speculable kernel object carries a monotonic `version: u64`, bumped on every mutation. This covers inodes, directory entries, file page ranges, handle tables, IPC endpoints, and environment and config objects. Versions never wrap in practice.
+- **Branch record:**
+  ```text
+  Branch {
+    domain: TrustDomainId,
+    trigger: TriggerKey,           // e.g. (app, InputClass::OpenKey) or AppStart
+    cap_generation: u64,           // capability table generation at fork
+    args: ArgsDigest,              // for level B: the exact syscall args predicted
+    read_set: [(ObjectId, version)],
+    buffered: [EffectRecord],      // in program order, never applied by the branch
+    state: BranchState,
+  }
+  ```
+- **Commit check**, performed when the real request arrives. All of these must hold:
+  1. `domain` equals the requester's domain;
+  2. the trigger or args match exactly (level B compares the real syscall arguments byte-for-byte with `args`);
+  3. `cap_generation` is unchanged, meaning no rights were revoked;
+  4. every `(id, v)` in `read_set` still has version `v`;
+  5. the branch is in state `Parked`.
+
+  If any check fails, the branch is aborted and the request runs normally. **Correctness never depends on prediction quality.**
+- **Atomicity.** Validation never takes a global lock.
+  - Level A promotes one object at a time. Its version check and the promotion happen inside that object's own critical section.
+  - Levels B and C take shared (read) locks on every read-set object, in `ObjectId` order to avoid deadlock. They check all versions and deliver the result (B) or adopt the branch state (C) while holding those locks, then release them. Read-sets are small (capped, default 64 entries *(to tune)*), so this stays cheap. A branch whose read-set exceeds the cap is marked non-committable.
+- **Buffered effects.** These are never applied by the branch. If an adopted branch (level C) contains buffered effects, they are **replayed for real, in program order**, as part of the commit. If any replay fails, everything rolls back to the pre-commit snapshot. This is the inverse of external synchrony (Rethink the Sync, Nightingale et al., OSDI'06): nothing becomes externally visible until real, non-speculative execution would have made it visible. TxOS (Porter et al., SOSP'09) informs the isolation semantics. We deliberately do not implement general transactional writes.
+- **Invariant.** A committed result is byte-identical to the result non-speculative execution would have produced at commit time. This is the core M6 test.
+
+## 7. What counts as "effectful"
+
+An operation is **effectful** if any one of these holds:
+
+1. **Persistent mutation.** It changes state that outlives the sandbox: file data, metadata (mtime, atime, size, links), directory entries, persistent config.
+2. **External observability.** It can be observed outside the branch's trust domain: network send (including connect and DNS), IPC to another app or service, device I/O, audio, display, logging to a shared sink.
+3. **Destructive consumption.** It consumes from a shared queue: socket `recv`, pipe read, input-event dequeue, accept.
+4. **Shared-state advance.** It advances state that others observe: reading a cryptographic RNG that advances a shared pool, timers or alarms registered with the kernel.
+
+Operation classes:
+
+| Class | Meaning | Speculative treatment |
+|---|---|---|
+| `Pure` | Computation only, deterministic | Run |
+| `ReadOnly` | Idempotent read of versioned kernel objects | Run, record in read-set |
+| `Volatile` | Non-repeatable value (wall clock, monotonic time, randomness) | Allowed only if the app declares a tolerance (intent API). Otherwise the branch becomes non-committable at that point and parks |
+| `Effectful{Buffer}` | Writes local to the app's own domain, e.g. its private temp files | Captured in the branch's COW view, so later branch reads see it. Never applied, only replayed at level C commit |
+| `Effectful{Skip}` | Everything else effectful | The branch stops (parks) before it |
+
+**Default is `Effectful{Skip}`.** The analyzer and the learner may only *prove* an operation into a cheaper class. App hints cannot override this classification (see INTENT_API).
+
+## 8. Security model
+
+### Capabilities
+- Each process holds a handle table. A handle carries an object reference and a rights bitmask (`READ`, `WRITE`, `EXEC`, `MAP`, `SEND`, `RECV`, `DUP`, `TRANSFER`, …), in the style of seL4 capabilities and Zircon handles. There is no ambient authority: a process can reach only what its handles reach.
+- A **speculative branch receives an attenuated copy** of the table:
+  - `WRITE`, `SEND`, and `TRANSFER` rights are removed;
+  - network handles are removed;
+  - IPC endpoints to other domains are removed.
+  - Attenuation is enforced by the capability layer, not by trusting the speculation engine to behave.
+- Revocation bumps `cap_generation`, which invalidates any parked branch.
+
+### Trust domains
+
+```mermaid
+flowchart LR
+  subgraph D1["Trust domain = (user, app id, label)"]
+    P1[process] --- B1[spec branch]
+    C1[(spec cache tier D1)]
+  end
+  subgraph D2["Other domain"]
+    P2[process]
+  end
+  B1 -. no handles .-> P2
+  B1 --> C1
+  C1 -- "promote on commit only" --> SC[(shared page cache)]
+```
+
+- A trust domain is `(user, app identity, label)`. Speculation runs for **at most one domain per core at a time**, and only on cores whose SMT siblings are idle or running the same domain (core scheduling).
+- **Cache and timing mitigations:**
+  - IBPB and an L1D flush on every transition into or out of speculative work, where the CPU supports them;
+  - VERW-based buffer clearing on the relevant CPUs;
+  - timers inside branches coarsened to 1 ms *(to tune)*;
+  - a per-domain speculative cache tier. Pages fetched speculatively are visible only to their domain until commit promotes them, so another domain cannot time a lookup to learn what was prefetched;
+  - a global kill-switch (`spec=off`) and per-domain opt-out.
+- **Honest limit:** these measures reduce side channels but do not eliminate them. Speculation deliberately changes latency, and latency is observable. A same-domain observer learning its own predictions is acceptable. A cross-domain observer is the threat, and the mitigations target that case. A dedicated threat-model review happens before M6 ends.
+
+### Privacy of traces
+- Traces and graphs are **private user data**.
+- They are stored only on the local machine, per user, in a store owned by that user's domain.
+- The store is capped (default 8 MB per user *(to tune)*) and old entries age out by exponential decay.
+- A wipe command and a per-app opt-out are provided.
+- Nothing is sent off the machine by the kernel. Optional AI-based diagnostics can only live in user space and must ask for their own capabilities.
+
+## 9. Deterministic recovery
+
+- **Explicit errors.** `jako-abi::Errno` at the ABI boundary and typed error enums inside the kernel. No stringly-typed errors.
+- **Small state machines.** Each branch follows exactly this machine, with transitions as total functions in `jako-recovery`:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Proposed
+  Proposed --> Admitted: admission ok
+  Proposed --> Aborted: budget / domain / class
+  Admitted --> Running: scheduled (Speculative class)
+  Running --> Parked: reached slice end / effect boundary / fuel out
+  Running --> Aborted: memory pressure / fault / preempt-drop
+  Parked --> Validating: real request arrives
+  Parked --> Aborted: timeout / invalidated / pressure
+  Validating --> Committed: read-set valid
+  Validating --> Aborted: stale / mismatch
+  Committed --> [*]
+  Aborted --> [*]
+```
+
+- **Clean rollback.** A branch owns exactly two things: its COW page set and its arena, both on quota frames. Aborting a branch releases them, with nothing else to undo, because the branch never mutates shared state.
+- **Fallible allocation.**
+  - Every speculative path uses `try_reserve` and arena allocation. Allocation failure becomes `Aborted(OutOfQuota)`, never a panic.
+  - Speculative crates `deny` `unwrap`, `expect`, `panic!` and unchecked indexing (clippy).
+- `panic = "abort"`. A kernel panic halts and dumps state to serial. It is never used for control flow.
+- `unsafe` code exists only in `jako-arch-*` (see CONTRIBUTING).
+
+## 10. Kernel subsystems
+
+### Boot (x86_64)
+- Limine boot protocol, through the `limine` crate.
+- The higher-half kernel is linked by a custom linker script.
+- `jako-arch-x86_64` owns `_start` through `entry_point!` (ADR-0008). It parses the Limine responses and calls the safe `kernel_main(BootInfo)`.
+  - Done in M0: bootloader info and firmware type.
+  - Coming in M1: memory map, HHDM offset, RSDP and framebuffer, plus GDT, TSS and IDT setup.
+
+### Memory
+- Physical frame allocator: a bitmap or buddy allocator with per-frame refcounts.
+- Real x86_64 4-level page tables (5-level later).
+- **COW:** shared pages are mapped read-only with a software-available PTE bit marking them COW. On a write fault the kernel copies the page if refcount > 1, otherwise flips it to writable.
+  - `fork` and `snapshot` share all user pages COW.
+  - A speculative snapshot is the same mechanism, except its new frames come from the **speculative pool**.
+- Kernel heap: a slab allocator over frames, plus `alloc`.
+- **Speculative pool:** a hard cap (default 32 MB, range 16–64 MB) split into per-domain quotas. Under memory pressure (normal free memory below the watermark) every branch is aborted immediately in LIFO order before any normal allocation can fail.
+
+### Interrupts and timers
+- LAPIC timer in TSC-deadline mode, with HPET or PIT as calibration fallback.
+- IOAPIC for devices.
+- Interrupt entry stubs are naked functions (stable Rust) in the arch crate.
+
+### Scheduler
+- Classes in strict priority: `Interactive > Normal > Background > Speculative`.
+- Speculative tasks run only when a core has nothing else to run. They are preempted at the next tick or IPI as soon as non-speculative work becomes runnable. Target preemption latency is under 50 µs *(to measure)*.
+- A preempted branch may be parked or dropped, depending on how much progress it made.
+- A **budget governor** issues speculative CPU tokens each period. Tokens shrink to zero on battery below a threshold, under thermal pressure, or when the measured waste ratio exceeds a limit. In QEMU these inputs are simulated, and ACPI battery and thermal support comes later.
+- Interactive boost: the process that received the latest input event gets the `Interactive` class for a short window.
+
+### WASM runtime
+- `jako-wasm` wraps one engine (see DECISIONS: start with an interpreter).
+- WASM linear memory is ordinary user memory, so COW snapshotting of an instance costs nothing extra.
+- Fuel metering bounds every speculative run.
+- Each app runs as a ring-3 process hosting its WASM instance. The engine runs in the app's own address space, so the kernel's TCB does not include the engine.
+
+## 11. Analyzer and learner
+
+### Analyzer (install-time "decompiler")
+
+1. Parse and validate the module with `wasmparser`.
+2. Build the call graph and per-function CFGs. Identify imports from WASI or Jako modules as **syscall sites**.
+3. Classify each site:
+   - the import's base class comes from a table;
+   - it is refined by argument analysis. For example, `path_open` with read-only flags is `ReadOnly`, while `path_open` with `O_CREAT` is `Effectful`.
+4. **Backward-slice** each argument through the WASM stack, locals, globals and, conservatively, linear memory. Pointer arguments (paths, buffers) need the slice to compute the bytes in memory, so we slice through the stores that wrote them. Ambiguous aliasing makes the slice "unbounded", which means the site falls back to runtime learning.
+5. Emit a manifest. It contains, per site: class, slice (as a tiny self-contained WASM function), and the slice's inputs (which values from the live instance it needs). The manifest is keyed by the module hash.
+
+The analyzer runs as a **user-space WASM service**. `jako-analyzer` is `no_std` and compiles to wasm32. Parsing untrusted modules therefore never happens in ring 0, and the kernel validates the manifest's structure before using it. On the host, the same crate is unit-tested with `cargo test`.
+
+### Learner
+- **Path templating:** `/home/alice/notes/2026-11-29.md` → `/home/<user>/notes/<date>.md`. The rules recognize user, date, number, hash or uuid, and extension classes.
+- **Episodes:** traces are split at trigger events and at idle gaps longer than a threshold.
+- **Predictors** (all bounded):
+  - per-trigger frequency counters;
+  - first- and second-order Markov chains over syscall templates;
+  - a DAG merge of frequent episodes, with edge probabilities and decay.
+- **Memory:** a few KB to a few MB per app, with a global cap. Least-recently-useful apps are evicted first.
+- **Where it runs:** online, in the kernel (cheap updates and predictions on the hot path), persisted through the per-user store service.
+- **Feedback:** every commit and abort is fed back, so a predictor's confidence is calibrated on observed hit rate rather than raw frequency.
+
+## 12. Risks and open questions
+
+Status labels below: **Risk** means it may not work. **Open** means we haven't decided yet.
+
+1. **Risk – the benefit may be small on fast hardware.** With NVMe and warm caches, levels A and B may save only microseconds. The gains are expected under cold caches, slow media (SD cards, network filesystems, HDDs), and compute-heavy startup. The M7 demo must also report a fast-storage configuration.
+2. **Risk – slicing through linear memory is hard.** Rust and C compiled to WASM keep most data in linear memory, so many slices will be imprecise or unbounded. The fallback is runtime learning plus level A.
+3. **Risk – accuracy for input-driven behavior is unknown.** Level C depends on predicting *which* input comes next. It may be useful only for highly repetitive workflows.
+4. **Risk – energy waste.** Wrong predictions burn CPU and power. We measure the waste ratio, and the governor reduces speculation when it rises.
+5. **Risk – side channels.** These are mitigated, not eliminated (see §8). A threat-model review is due before M6 ends.
+6. **Risk – validation overhead.** Version counters on every object, plus read-set checks, cost something on every syscall even when speculation is off. The budget is under 2% overhead on syscall microbenchmarks *(to measure)*.
+7. **Risk – scope.** A kernel, a WASM runtime, an analyzer and a learner add up to a multi-year effort. We reuse crates (Limine, `wasmparser`, an existing WASM engine) and keep milestones small.
+8. **Risk – language-based isolation.** A logic bug in a safe service can still corrupt kernel state (see §2).
+9. **Open – license compatibility of dependencies.**
+   - The kernel is GPL-2.0-only.
+   - **Apache-2.0-only** crates are *not* compatible with GPL-2.0-only. MIT, BSD, ISC, Zlib, and dual `MIT OR Apache-2.0` crates are fine. MPL-2.0 is compatible unless the file is marked "Incompatible With Secondary Licenses".
+   - A `cargo-deny` license policy lands in M0.
+10. **Open – ABI style.** io_uring (Axboe, 2019) shows that a shared-ring, batched ABI greatly cuts syscall overhead, and also that it is a large attack surface. Jako starts with a plain synchronous syscall ABI and may add a batched submission ring later.
+11. **Open – native binaries.** These get runtime learning only. The ELF loader is not planned before M7.
+12. **Open – the ring-0 WASM option** (see §2).
+13. **Open – multi-user trust domains**, i.e. how the label component is assigned (per app vs. per window or document). This matters once a UI exists.
+
+## 13. Not blocking a future UI
+
+- Input events are first-class **triggers**, so a future compositor or shell only has to deliver input through the kernel's input queue, with event classes.
+- The `Interactive` scheduling class and interactive boost already exist.
+- Display output is effectful (§7), so it is never speculated. Pre-rendering into a private, domain-local buffer is allowed: it counts as `Effectful{Buffer}` and is committed only via level C.
+- Trust-domain labels have room for per-window or per-document granularity.
+
+## References
+
+- Nightingale, Chen, Flinn. *Speculative Execution in a Distributed File System* (Speculator). SOSP 2005.
+- Nightingale, Veeraraghavan, Chen, Flinn. *Rethink the Sync*. OSDI 2006.
+- Porter, Hofmann, Rossbach, Benn, Witchel. *Operating System Transactions* (TxOS). SOSP 2009.
+- Chang, Gibson. *Automatic I/O Hint Generation through Speculative Execution* (SpecHint). OSDI 1999.
+- Collins et al. *Speculative Precomputation: Long-range Prefetching of Delinquent Loads*. ISCA 2001.
+- Zilles, Sohi. *Execution-based Prediction Using Speculative Slices*. ISCA 2001.
+- Boos, Liyanage, Ijaz, Zhong. *Theseus: an Experiment in Operating System Structure and State Management*. OSDI 2020.
+- Peng et al. *Asterinas: A Linux ABI-Compatible, Rust-Based Framekernel OS with a Small and Sound TCB*. USENIX ATC 2025.
+- Klein et al. *seL4: Formal Verification of an OS Kernel*. SOSP 2009.
+- Redox OS project documentation.
+- Kung, Robinson. *On Optimistic Methods for Concurrency Control*. TODS 1981.
+- Axboe. *Efficient IO with io_uring*. 2019.

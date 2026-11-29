@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! 16550 UART driver for COM1, the early kernel console.
+//!
+//! M0 runs on a single CPU with interrupts disabled, so writes need no lock.
+//! M1 adds a spinlock once interrupts and SMP exist.
+
+use crate::port::Port8;
+use core::fmt;
+
+const COM1: u16 = 0x3F8;
+
+/// Offsets of the 16550 registers from the base port.
+const DATA: u16 = 0;
+const INT_ENABLE: u16 = 1;
+const FIFO_CTRL: u16 = 2;
+const LINE_CTRL: u16 = 3;
+const MODEM_CTRL: u16 = 4;
+const LINE_STATUS: u16 = 5;
+
+const LSR_TX_EMPTY: u8 = 1 << 5;
+
+fn reg(offset: u16) -> Port8 {
+    // SAFETY: COM1 (0x3F8..=0x3FF) is the standard PC serial port. These
+    // registers are byte-wide and have no effect beyond the UART.
+    unsafe { Port8::new(COM1 + offset) }
+}
+
+/// Initialize COM1 as 115200 baud, 8N1, FIFO enabled, no interrupts.
+pub(crate) fn init() {
+    reg(INT_ENABLE).write(0x00); // no UART interrupts
+    reg(LINE_CTRL).write(0x80); // DLAB on: next two writes set the divisor
+    reg(DATA).write(0x01); // divisor low byte: 115200 baud
+    reg(INT_ENABLE).write(0x00); // divisor high byte
+    reg(LINE_CTRL).write(0x03); // DLAB off, 8 data bits, no parity, 1 stop bit
+    reg(FIFO_CTRL).write(0xC7); // enable and clear FIFOs, 14-byte threshold
+    reg(MODEM_CTRL).write(0x03); // DTR + RTS
+}
+
+fn write_byte(byte: u8) {
+    // Bounded wait: if the UART never drains (absent device), drop the byte
+    // rather than hanging the kernel.
+    for _ in 0..100_000 {
+        if reg(LINE_STATUS).read() & LSR_TX_EMPTY != 0 {
+            reg(DATA).write(byte);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Zero-sized handle to the serial console, implementing [`fmt::Write`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Serial;
+
+impl fmt::Write for Serial {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for byte in s.bytes() {
+            if byte == b'\n' {
+                write_byte(b'\r');
+            }
+            write_byte(byte);
+        }
+        Ok(())
+    }
+}

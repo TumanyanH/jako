@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# ADR-0004: pinned stable toolchain. Bump deliberately, in its own commit.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy", "rust-src", "llvm-tools"]
+targets = ["x86_64-unknown-none"]
+profile = "minimal"

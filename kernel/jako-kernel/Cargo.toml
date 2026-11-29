@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-kernel"
+description = "Jako kernel entry crate: wires the safe-Rust kernel services together on top of the HAL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "jako-kernel"
+test = false
+bench = false
+
+[features]
+# Report the result to QEMU via isa-debug-exit (used by `cargo xtask test-boot`).
+test-boot = []
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+jako-arch-x86_64 = { path = "../jako-arch-x86_64" }
+
+[dependencies]
+
+[lints]
+workspace = true

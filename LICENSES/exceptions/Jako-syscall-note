@@ -1,0 +1,33 @@
+SPDX-Exception-Identifier: LicenseRef-Jako-syscall-note
+SPDX-URL: (none; Jako-specific text adapted from the Linux syscall note)
+Usage-Guide:
+  This exception applies to the Jako kernel as a whole. It is stated here
+  and referenced from COPYING. Kernel source files carry the plain header
+    // SPDX-License-Identifier: GPL-2.0-only
+  The exception text differs from SPDX's "Linux-syscall-note", so it must
+  not be attached using that identifier. SPDX 2.3 does not allow LicenseRef
+  identifiers in a WITH expression. For that reason this exception is
+  attached at the project level (COPYING), not in per-file headers.
+License-Text:
+
+NOTE! This copyright does *not* cover user programs that use Jako kernel
+services by normal system calls, or by the Jako intent/hint interface
+(including the WebAssembly imports and binary structures defined by the
+jako-abi and jako-intent-api crates). This is merely considered normal use
+of the kernel, and does *not* fall under the heading of "derived work".
+
+"Normal system calls" and "the intent/hint interface" mean the documented
+interfaces through which programs running in user space request services
+from the kernel, declare intents, provide hints, or query predictions. They
+do not include loading code into the kernel's address space or linking
+against kernel-internal crates.
+
+Also note that the GPL is copyrighted by the Free Software Foundation, but
+the instance of code that it refers to (the Jako kernel) is copyrighted by
+the Jako contributors who actually wrote it.
+
+Also note that the only valid version of the GPL as far as the Jako kernel
+is concerned is _this_ particular version of the license (i.e. v2, not v2.2
+or v3.x or whatever), unless explicitly otherwise stated.
+
+The Jako contributors

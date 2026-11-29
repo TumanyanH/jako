@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Dependency policy, enforced by `cargo xtask ci` (ADR-0001, CONTRIBUTING.md).
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-none"]
+
+[licenses]
+# Only GPL-2.0-only-compatible licenses. Apache-2.0 is deliberately NOT listed:
+# an "Apache-2.0"-only crate is incompatible with GPL-2.0-only, while
+# "MIT OR Apache-2.0" crates still pass through their MIT option.
+allow = [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+]
+confidence-threshold = 0.9
+# The list is policy, not inventory: allowed licenses need not be in use yet.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own unpublished crates are checked by `cargo xtask spdx-check` instead.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between our own unpublished crates are fine.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
