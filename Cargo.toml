@@ -40,7 +40,7 @@ default-members = [
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
-repository = "https://example.invalid/jako"  # placeholder until a public repo exists
+repository = "https://github.com/TumanyanH/jako"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

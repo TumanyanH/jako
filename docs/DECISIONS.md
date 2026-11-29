@@ -133,5 +133,7 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - per-CPU syscall scratch slots.
 - **Recommendation:** add SMP after M3 and before M6. Core scheduling for trust domains (ARCHITECTURE §8) needs it.
 
-### OPEN-13 — Repository hosting and CI
-- **Open:** where the public repository and CI live. `repository` in `Cargo.toml` is a placeholder.
+### OPEN-13 — CI hosting
+- **Repository:** https://github.com/TumanyanH/jako (since 2026-11-29).
+- **Open:** hosted CI. `cargo xtask ci` needs QEMU, OVMF, Limine 12.x, xorriso and cargo-deny on the runner.
+- **Recommendation:** a GitHub Actions workflow on Ubuntu that installs those packages and runs `cargo xtask ci`.
