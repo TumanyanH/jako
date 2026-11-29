@@ -26,6 +26,8 @@ const LIMINE_MAJOR: &str = "12";
 /// to isa-debug-exit: `(0x10 << 1) | 1`.
 const QEMU_SUCCESS: i32 = 33;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(90);
+/// QEMU `-smp` settings every boot test runs with.
+const BOOT_TEST_SMP: [&str; 2] = ["1", "4,sockets=1,cores=2,threads=2"];
 /// The kernel must print exactly this line on the serial console.
 const BOOT_BANNER: &str = "Jako";
 
@@ -37,7 +39,8 @@ commands:
   iso          build the kernel, runtime, WASM apps, initramfs and a BIOS+UEFI ISO
   initramfs    build only build/initramfs.tar
   run          build the ISO and boot it in QEMU (serial on stdio, Ctrl-A X to quit)
-  test-boot    headless boot test under BIOS and UEFI; pass = banner + success exit
+  test-boot    headless boot test under BIOS and UEFI, with 1 and 4 CPUs;
+               pass = banner + success exit
   test-host    cargo test for the portable crates
   spdx-check   fail if a source file lacks an SPDX-License-Identifier header
   trace-ebpf   build the eBPF object for jako-trace-harness (nightly + bpf-linker)
@@ -46,6 +49,7 @@ commands:
 options:
   --release    build the kernel in release mode
   --uefi       (run) boot with OVMF instead of BIOS
+  --smp=N      (run) QEMU -smp value (default: 1)
 
 environment:
   JAKO_LIMINE_DIR  Limine binaries directory  (default: /usr/share/limine)
@@ -64,6 +68,8 @@ enum Firmware {
 struct Opts {
     release: bool,
     uefi: bool,
+    /// QEMU `-smp` value for `run`.
+    smp: String,
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -74,11 +80,15 @@ fn main() -> ExitCode {
         eprint!("{HELP}");
         return ExitCode::from(2);
     };
-    let mut opts = Opts::default();
+    let mut opts = Opts {
+        smp: String::from("1"),
+        ..Opts::default()
+    };
     for arg in args {
         match arg.as_str() {
             "--release" => opts.release = true,
             "--uefi" => opts.uefi = true,
+            a if a.starts_with("--smp=") => opts.smp = String::from(&a["--smp=".len()..]),
             other => {
                 eprintln!("xtask: unknown option `{other}`\n\n{HELP}");
                 return ExitCode::from(2);
@@ -370,9 +380,9 @@ fn build_iso(opts: &Opts, test_boot: bool) -> Result<PathBuf> {
 
 /// `serial` is the QEMU `-serial` backend: `mon:stdio` for interactive runs
 /// (Ctrl-A X quits), plain `stdio` for captured test boots.
-fn qemu(iso: &Path, firmware: Firmware, serial: &str) -> Result<Command> {
+fn qemu(iso: &Path, firmware: Firmware, smp: &str, serial: &str) -> Result<Command> {
     let mut cmd = Command::new(env_or("JAKO_QEMU", "qemu-system-x86_64"));
-    cmd.args(["-M", "q35", "-m", "512M", "-smp", "1"])
+    cmd.args(["-M", "q35", "-m", "512M", "-smp", smp])
         .arg("-cdrom")
         .arg(iso)
         .args(["-serial", serial, "-display", "none", "-no-reboot"])
@@ -401,15 +411,16 @@ fn run(opts: &Opts) -> Result {
         Firmware::Bios
     };
     // Serial is on stdio. The default build halts after booting; quit with Ctrl-A X.
-    run_cmd(&mut qemu(&iso, firmware, "mon:stdio")?)
+    run_cmd(&mut qemu(&iso, firmware, &opts.smp, "mon:stdio")?)
 }
 
 /// Boot headless with a timeout. Pass = QEMU exits with the success code and
 /// the serial log contains the banner line.
-fn boot_once(iso: &Path, firmware: Firmware) -> Result {
-    let log_path = root().join(format!("build/serial-{firmware:?}.log").to_lowercase());
+fn boot_once(iso: &Path, firmware: Firmware, smp: &str) -> Result {
+    let cpus = smp.split(',').next().unwrap_or(smp);
+    let log_path = root().join(format!("build/serial-{firmware:?}-smp{cpus}.log").to_lowercase());
     let log = fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
-    let mut child = qemu(iso, firmware, "stdio")?
+    let mut child = qemu(iso, firmware, smp, "stdio")?
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(Stdio::inherit())
@@ -436,7 +447,7 @@ fn boot_once(iso: &Path, firmware: Firmware) -> Result {
     let serial = String::from_utf8_lossy(&fs::read(&log_path).unwrap_or_default()).into_owned();
     let elapsed = start.elapsed().as_secs_f32();
     println!(
-        "--- serial ({firmware:?}, {elapsed:.1}s) ---\n{}\n---",
+        "--- serial ({firmware:?}, -smp {smp}, {elapsed:.1}s) ---\n{}\n---",
         serial.trim_end()
     );
 
@@ -483,12 +494,15 @@ fn strip_ansi(s: &str) -> String {
 fn test_boot(opts: &Opts) -> Result {
     let iso = build_iso(opts, true)?;
     let mut failures = Vec::new();
-    for firmware in [Firmware::Bios, Firmware::Uefi] {
-        match boot_once(&iso, firmware) {
-            Ok(()) => println!("test-boot {firmware:?}: PASS"),
-            Err(e) => {
-                println!("test-boot {firmware:?}: FAIL: {e}");
-                failures.push(e);
+    // One CPU, and four CPUs as two SMT cores (ADR-0023), on both firmwares.
+    for smp in BOOT_TEST_SMP {
+        for firmware in [Firmware::Bios, Firmware::Uefi] {
+            match boot_once(&iso, firmware, smp) {
+                Ok(()) => println!("test-boot {firmware:?} -smp {smp}: PASS"),
+                Err(e) => {
+                    println!("test-boot {firmware:?} -smp {smp}: FAIL: {e}");
+                    failures.push(e);
+                }
             }
         }
     }

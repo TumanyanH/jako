@@ -284,6 +284,41 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - decide and build OPEN-15 first: that would delay M6 considerably;
   - a scripted test object that bumps versions without real writes: apps could never write, and the M7 workload needs writes.
 
+### ADR-0029 — M5b implementation choices (amends ADR-0023)
+- **Status:** Decided (2026-11-29, during M5b).
+- **Per-CPU data:**
+  - Each CPU's `PerCpu` (in `jako-arch-x86_64::percpu`) holds:
+    - its own address (`gs:0`);
+    - the `syscall` kernel-stack and user-stack scratch slots;
+    - its current thread;
+    - its published page-table root;
+    - its GDT, TSS and double-fault IST stack.
+  - The trap stub `swapgs`es when CS says user mode. The `syscall` stub `swapgs`es first and joins the trap path after that check.
+  - **Known limit:** an NMI or #MC arriving between `syscall` and `swapgs` would run with the user GS. The kernel uses no NMIs yet.
+- **Cross-CPU calls:** one mailbox with a fixed set of ops (no function pointers):
+  - ping, flush a page, flush a space, and probe (used by the tests);
+  - every kernel spin loop, `IrqSpinLock` included, calls `smp::relax`, which services the mailbox. So a CPU that spins with interrupts disabled still answers, and two CPUs waiting on each other cannot deadlock;
+  - a call gives up after 1 s (a halted CPU).
+- **TLB shootdown:**
+  - Each CPU publishes its root with SeqCst *before* writing CR3. A changer fences, then flushes the CPUs whose published root matches, or every CPU for kernel addresses.
+  - The flushed paths: COW break, snapshot (the parent loses write access), and kernel unmap.
+- **Thread handoff:** a per-thread `ON_CPU` flag is claimed by the CPU that switches in, and cleared by the switch assembly after the outgoing thread's registers are saved. Reaping waits for the flag.
+- **Scheduler additions beyond ADR-0023:**
+  - per-CPU idle threads: an AP's boot context becomes its idle thread;
+  - **pinning:** the boot thread, which programs CPU 0's timer, is pinned to CPU 0, and `proc::spawn_pinned` pins processes;
+  - **cross-CPU rotation:** when a quantum ends, any waiting same-class task on any CPU goes first. Without it, N+1 tasks on N CPUs leave N−1 of them unpreempted.
+- **Core-scheduling wait:**
+  - the CPU that triggers an eviction waits at most 50 ms for the sibling to call `schedule`;
+  - the sibling may still be running kernel code (its switch path) briefly after that, but never more of the speculative task's user code.
+- **Ticks:** each CPU's LAPIC timer preempts its own CPU. Only CPU 0 advances the global tick count and wakes sleepers. `timer::ticks()` is per CPU.
+- **Deferred:**
+  - **Per-address-space page-table locks.** The single global page-table lock is correct on SMP, because every flush happens under it or right after it. It only costs scalability.
+  - **Per-CPU frame caches.** The buddy allocator is under one lock.
+  - Both are to be measured in M7 before they are added.
+- **Topology:**
+  - SMT siblings come from CPUID leaf 0xB, from the APIC id bits below the SMT shift.
+  - QEMU's default AMD model prints a warning for `threads=2` but still reports the topology. The boot tests pair CPUs 0+1 and 2+3.
+
 ---
 
 ## Open (each has a recommendation)
@@ -330,8 +365,8 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 ### OPEN-12 — Default confidence threshold and adaptation → decided in ADR-0025
 - **Original recommendation:** 0.6 static for M6, then adaptive per app based on measured precision and the waste ratio in M7.
 
-### OPEN-14 — SMP → decided in ADR-0023
-- **Current state (M2):** a single CPU is assumed. Supporting more CPUs needs:
+### OPEN-14 — SMP → decided in ADR-0023, built in M5b (ADR-0029)
+- **State before M5b (M2):** a single CPU was assumed. Supporting more CPUs needs:
   - per-CPU data, via GS and `swapgs`;
   - per-space page-table locks;
   - TLB shootdowns;

@@ -1,11 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Processes and scheduling: connects the portable scheduler policy
-//! (`jako_core::sched`) to the frame layer's threads and timer.
+//! Processes and scheduling: connects the portable multi-CPU scheduler
+//! policy (`jako_core::smp`, ADR-0023) to the frame layer's threads, timers
+//! and IPIs.
 //!
-//! One process = one address space + one thread (for now). All state sits
-//! behind one interrupt-safe lock. Every path that switches threads
-//! computes the next thread under the lock, releases it, then switches.
+//! One process = one address space + one thread (for now), in its own trust
+//! domain. All state sits behind one interrupt-safe lock.
+//!
+//! # Switching
+//! Every path that switches threads:
+//! 1. computes the next thread for *its own CPU* under the lock;
+//! 2. releases the lock;
+//! 3. if core scheduling asked for it, waits for the SMT sibling to leave
+//!    its speculative task;
+//! 4. switches.
+//!
 //! Interrupts stay disabled from the decision until the switch.
+//!
+//! # CPUs
+//! - **Idle:** every CPU has its own idle thread. On an AP, that is the
+//!   AP's boot context.
+//! - **Ticks:** each CPU's timer drives its own preemption. Only CPU 0
+//!   advances the global tick count and wakes sleepers.
+//! - **The boot thread** (the test runner) is pinned to CPU 0, because it
+//!   programs that CPU's timer.
+//! - **Reschedule IPIs** kick an idle CPU when work becomes runnable, and
+//!   stop a killed thread that is running on another CPU.
 
 use crate::arch;
 use crate::arch::mm::paging::{MapError, USER_END};
@@ -19,7 +38,8 @@ use alloc::vec::Vec;
 use jako_abi::{Errno, Rights, handles, sys};
 use jako_core::cap::HandleTable;
 use jako_core::elf::{self, ElfError};
-use jako_core::sched::{Class, Scheduler, Stats};
+use jako_core::sched::{Class, Stats};
+use jako_core::smp::{SmpScheduler, SmpStats};
 use jako_fs::Ino;
 
 /// Where raw (non-ELF) test programs are loaded.
@@ -32,6 +52,10 @@ const STACK_PAGES: u64 = 64;
 pub const HEAP_BASE: u64 = 0x10_0000_0000;
 /// Ticks a task may run before others of its class get a turn (10 ms at 1 kHz).
 const QUANTUM_TICKS: u32 = 10;
+/// Frequency of the periodic scheduler tick on every CPU.
+pub const TICK_HZ: u32 = 1000;
+/// Trust domain of kernel threads.
+pub const KERNEL_DOMAIN: u32 = 0;
 /// Handle-table size per process.
 const MAX_HANDLES: usize = 64;
 /// Captured console output per process (for tests and diagnostics).
@@ -87,26 +111,104 @@ pub struct Process {
     pub last_error: Option<Errno>,
     /// Next free address of the `map_anon` region.
     pub heap_next: u64,
+    /// Trust domain (ARCHITECTURE §8): one per process for now.
+    pub domain: u32,
+}
+
+struct Sleeper {
+    deadline: u64,
+    id: ThreadId,
+    class: Class,
+    dom: u32,
+    /// The CPU the thread is pinned to, if any.
+    pin: Option<usize>,
 }
 
 struct State {
-    sched: Scheduler<ThreadId>,
+    sched: SmpScheduler<ThreadId, u32>,
     procs: BTreeMap<ThreadId, Process>,
-    /// (wake-up tick, thread, class)
-    sleepers: Vec<(u64, ThreadId, Class)>,
+    sleepers: Vec<Sleeper>,
     ticks: u64,
+    /// Dispatches after which a non-evicting CPU ran speculative work next
+    /// to a sibling running another domain (must stay 0).
+    core_violations: u64,
+}
+
+/// A scheduling decision for one CPU, carried out after the lock is released.
+struct Decision {
+    next: ThreadId,
+    /// An SMT sibling that must leave its speculative task first.
+    wait_for: Option<usize>,
 }
 
 impl State {
-    /// Run the scheduler and account the dispatch.
-    fn dispatch(&mut self, keep_current: bool) -> ThreadId {
-        let d = self.sched.schedule(keep_current);
+    /// Run the scheduler for `cpu` and account the dispatch.
+    fn dispatch(&mut self, cpu: usize, keep_current: bool) -> Decision {
+        let d = self.sched.schedule(cpu, keep_current);
         let ticks = self.ticks;
         if let Some(p) = self.procs.get_mut(&d.id) {
             p.dispatches += 1;
             p.first_dispatch_tick.get_or_insert(ticks);
         }
-        d.id
+        if let Some(s) = self.sched.sibling(cpu) {
+            for (a, b) in [(cpu, s), (s, cpu)] {
+                if let Some(r) = self.sched.current(a)
+                    && r.class == Class::Speculative
+                    && !self.sched.is_evicting(a)
+                    && self.sched.current(b).is_some_and(|x| x.dom != r.dom)
+                {
+                    self.core_violations += 1;
+                }
+            }
+        }
+        Decision {
+            next: d.id,
+            wait_for: d.wait_for,
+        }
+    }
+
+    /// An online CPU other than `except` that is idle, to kick with an IPI.
+    fn idle_cpu(&self, except: usize) -> Option<usize> {
+        (0..self.sched.cpu_count())
+            .find(|&c| c != except && arch::smp::online(c) && self.sched.current(c).is_none())
+    }
+
+    /// Reschedule `cpu`, whose running thread is `me`, if needed. A thread
+    /// that is no longer the scheduler's current (it was killed while
+    /// running here) is always switched away from.
+    fn resched(&mut self, cpu: usize, me: ThreadId, tick: bool) -> Option<Decision> {
+        let stale =
+            self.sched.idle(cpu) != Some(me) && self.sched.current(cpu).map(|r| r.id) != Some(me);
+        if stale {
+            return Some(self.dispatch(cpu, false));
+        }
+        let needed = if tick {
+            self.sched.tick(cpu)
+        } else {
+            self.sched.needs_resched(cpu)
+        };
+        needed.then(|| self.dispatch(cpu, true))
+    }
+}
+
+/// Carry out a decision (interrupts disabled).
+fn run(d: Decision) {
+    wait_for_sibling(d.wait_for);
+    let _ = arch::task::switch_to(d.next);
+}
+
+/// Core scheduling: kick the sibling and wait (at most 50 ms) until it has
+/// left its speculative task.
+fn wait_for_sibling(sibling: Option<usize>) {
+    let Some(s) = sibling else {
+        return;
+    };
+    arch::smp::send_resched(s);
+    let deadline = arch::timer::now_ns() + 50_000_000;
+    while with_state(|st| st.sched.is_evicting(s)).unwrap_or(false)
+        && arch::timer::now_ns() < deadline
+    {
+        arch::smp::relax();
     }
 }
 
@@ -139,24 +241,57 @@ pub enum SpawnError {
     ArgsTooLong,
 }
 
-/// Start the process layer: the idle thread, the scheduler and the hooks.
-/// The calling (boot) thread becomes an `Interactive` task.
+/// Start the process layer: CPU 0's idle thread, the scheduler and the
+/// hooks. The calling (boot) thread becomes an `Interactive` task pinned to
+/// CPU 0.
 pub fn init() -> Result<(), TaskError> {
     let idle = arch::task::spawn_kernel(arch::cpu::idle_forever)?;
-    let mut sched = Scheduler::new(idle, QUANTUM_TICKS);
-    sched.set_current(arch::task::current(), Class::Interactive);
+    let mut sched = SmpScheduler::new(arch::smp::detected_cpus(), idle, QUANTUM_TICKS);
+    sched.set_current(
+        0,
+        arch::task::current(),
+        Class::Interactive,
+        KERNEL_DOMAIN,
+        true,
+    );
     *STATE.lock() = Some(State {
         sched,
         procs: BTreeMap::new(),
         sleepers: Vec::new(),
         ticks: 0,
+        core_violations: 0,
     });
     arch::trap::set_hooks(arch::trap::Hooks {
         timer_tick: on_tick,
         syscall: on_syscall,
         user_fault: on_user_fault,
+        resched: on_resched,
     });
     Ok(())
+}
+
+/// Start the other CPUs and tell the scheduler about SMT siblings. Returns
+/// the number of CPUs online.
+pub fn start_cpus() -> usize {
+    let online = arch::smp::start_aps(ap_main);
+    arch::cpu::without_interrupts(|| {
+        with_state(|st| {
+            for cpu in 0..st.sched.cpu_count() {
+                if let Some(s) = arch::smp::sibling(cpu) {
+                    st.sched.set_siblings(cpu, s);
+                }
+            }
+        })
+    });
+    online
+}
+
+/// An AP's life after bring-up: its boot context becomes its idle thread.
+fn ap_main(cpu: usize) -> ! {
+    let me = arch::task::current();
+    with_state(|st| st.sched.set_idle(cpu, me));
+    arch::timer::start_periodic(TICK_HZ);
+    arch::cpu::idle_forever()
 }
 
 /// Load raw `program` bytes into a fresh address space and start it in
@@ -169,7 +304,15 @@ pub fn spawn(program: &[u8], arg: u64, class: Class) -> Result<ThreadId, SpawnEr
 pub fn spawn_regs(program: &[u8], regs: [u64; 3], class: Class) -> Result<ThreadId, SpawnError> {
     let space = AddressSpace::new().map_err(SpawnError::Map)?;
     load(&space, program)?;
-    start(space, CODE_BASE, STACK_TOP, regs, String::new(), class)
+    start(
+        space,
+        CODE_BASE,
+        STACK_TOP,
+        regs,
+        String::new(),
+        class,
+        None,
+    )
 }
 
 /// Map raw `program` at [`CODE_BASE`] and one stack page below [`STACK_TOP`].
@@ -198,6 +341,7 @@ pub fn spawn_in(space: AddressSpace, arg: u64, class: Class) -> Result<ThreadId,
         [arg, 0, 0],
         String::new(),
         class,
+        None,
     )
 }
 
@@ -235,7 +379,36 @@ pub fn spawn_elf(image: &[u8], args: &str, class: Class) -> Result<ThreadId, Spa
     // a function expects (rsp + 8 is 16-aligned) so the compiler's alignment
     // assumptions hold.
     let rsp = STACK_TOP - 8;
-    start(space, elf.entry, rsp, [0, 0, 0], String::from(args), class)
+    start(
+        space,
+        elf.entry,
+        rsp,
+        [0, 0, 0],
+        String::from(args),
+        class,
+        None,
+    )
+}
+
+/// Load raw `program` and start it in `class`, pinned to CPU `cpu` (it
+/// never runs anywhere else).
+pub fn spawn_pinned(
+    program: &[u8],
+    arg: u64,
+    class: Class,
+    cpu: usize,
+) -> Result<ThreadId, SpawnError> {
+    let space = AddressSpace::new().map_err(SpawnError::Map)?;
+    load(&space, program)?;
+    start(
+        space,
+        CODE_BASE,
+        STACK_TOP,
+        [arg, 0, 0],
+        String::new(),
+        class,
+        Some(cpu),
+    )
 }
 
 fn start(
@@ -245,6 +418,7 @@ fn start(
     regs: [u64; 3],
     args: String,
     class: Class,
+    pin: Option<usize>,
 ) -> Result<ThreadId, SpawnError> {
     let mut table = HandleTable::new(MAX_HANDLES);
     let console = table
@@ -268,12 +442,28 @@ fn start(
         output: Vec::new(),
         last_error: None,
         heap_next: HEAP_BASE,
+        domain: thread.0 + 1,
     };
+    let dom = process.domain;
     arch::cpu::without_interrupts(|| {
-        with_state(|st| {
+        let cpu = arch::smp::cpu_index();
+        let kick = with_state(|st| {
             st.procs.insert(thread, process);
-            st.sched.make_runnable(thread, class);
+            match pin {
+                Some(p) => {
+                    st.sched.make_runnable(p, thread, class, dom, true);
+                    (p != cpu).then_some(p)
+                }
+                None => {
+                    st.sched.make_runnable(cpu, thread, class, dom, false);
+                    st.idle_cpu(cpu)
+                }
+            }
         })
+        .flatten();
+        if let Some(k) = kick {
+            arch::smp::send_resched(k);
+        }
     });
     Ok(thread)
 }
@@ -292,9 +482,19 @@ pub fn ticks() -> u64 {
     with_state(|st| st.ticks).unwrap_or(0)
 }
 
-/// Scheduler statistics.
+/// Scheduler statistics (all CPUs).
 pub fn sched_stats() -> Stats {
+    smp_stats().sched
+}
+
+/// Multi-CPU scheduler statistics: dispatches, steals, evictions.
+pub fn smp_stats() -> SmpStats {
     with_state(|st| st.sched.stats()).unwrap_or_default()
+}
+
+/// Core-scheduling violations seen at dispatch time (must stay 0).
+pub fn core_violations() -> u64 {
+    with_state(|st| st.core_violations).unwrap_or(0)
 }
 
 /// Inspect a process.
@@ -305,17 +505,29 @@ pub fn with_process<R>(id: ThreadId, f: impl FnOnce(&Process) -> R) -> Option<R>
         .and_then(|st| st.procs.get(&id).map(f))
 }
 
-/// Block the calling thread for `n` timer ticks.
+/// Block the calling thread for `n` timer ticks (CPU 0's ticks).
 pub fn sleep_ticks(n: u64) {
     arch::cpu::without_interrupts(|| {
-        let next = with_state(|st| {
-            let me = arch::task::current();
-            let class = st.sched.current().map_or(Class::Interactive, |(_, c)| c);
-            st.sleepers.push((st.ticks + n, me, class));
-            st.dispatch(false)
+        let cpu = arch::smp::cpu_index();
+        let me = arch::task::current();
+        let d = with_state(|st| {
+            let (class, dom, pinned) = st
+                .sched
+                .current(cpu)
+                .map_or((Class::Interactive, KERNEL_DOMAIN, false), |r| {
+                    (r.class, r.dom, r.pinned)
+                });
+            st.sleepers.push(Sleeper {
+                deadline: st.ticks + n,
+                id: me,
+                class,
+                dom,
+                pin: pinned.then_some(cpu),
+            });
+            st.dispatch(cpu, false)
         });
-        if let Some(next) = next {
-            let _ = arch::task::switch_to(next);
+        if let Some(d) = d {
+            run(d);
         }
     });
 }
@@ -323,31 +535,47 @@ pub fn sleep_ticks(n: u64) {
 /// Give up the CPU to other runnable tasks of the same or higher class.
 pub fn yield_now() {
     arch::cpu::without_interrupts(|| {
-        if let Some(next) = with_state(|st| st.dispatch(true)) {
-            let _ = arch::task::switch_to(next);
+        let cpu = arch::smp::cpu_index();
+        if let Some(d) = with_state(|st| st.dispatch(cpu, true)) {
+            run(d);
         }
     });
 }
 
 /// Stop a process that is not the caller. Its record stays until [`collect`].
+/// If it is running on another CPU, that CPU is told to switch away.
 pub fn kill(id: ThreadId) -> Result<(), TaskError> {
     arch::cpu::without_interrupts(|| {
         arch::task::kill(id)?;
-        with_state(|st| {
-            st.sched.remove(id);
-            st.sleepers.retain(|&(_, t, _)| t != id);
+        let running_on = with_state(|st| {
+            let running_on = st.sched.remove(id);
+            st.sleepers.retain(|s| s.id != id);
             let ticks = st.ticks;
             if let Some(p) = st.procs.get_mut(&id) {
                 p.exit.get_or_insert((ExitReason::Killed, ticks));
             }
-        });
+            running_on
+        })
+        .flatten();
+        if let Some(cpu) = running_on {
+            arch::smp::send_resched(cpu);
+        }
         Ok(())
     })
 }
 
-/// Remove a stopped process and release its resources. Returns its final record.
+/// Remove a stopped process and release its resources. Returns its final
+/// record. A thread killed while running on another CPU is released once
+/// that CPU has switched away from it (waits at most 100 ms).
 pub fn collect(id: ThreadId) -> Option<Process> {
-    arch::task::reap();
+    let deadline = arch::timer::now_ns() + 100_000_000;
+    loop {
+        arch::task::reap();
+        if !arch::task::exists(id) || arch::timer::now_ns() > deadline {
+            break;
+        }
+        arch::smp::relax();
+    }
     arch::cpu::without_interrupts(|| {
         with_state(|st| {
             if st.procs.get(&id).is_some_and(|p| p.exit.is_some()) {
@@ -363,44 +591,64 @@ pub fn collect(id: ThreadId) -> Option<Process> {
 /// End the calling user thread and switch away for good.
 pub fn exit_current(reason: ExitReason) -> ! {
     arch::cpu::disable_interrupts();
+    let cpu = arch::smp::cpu_index();
     let me = arch::task::current();
-    let next = with_state(|st| {
+    let d = with_state(|st| {
         let ticks = st.ticks;
         if let Some(p) = st.procs.get_mut(&me) {
             p.exit = Some((reason, ticks));
         }
         st.sched.remove(me);
-        st.dispatch(false)
+        st.dispatch(cpu, false)
     });
-    match next {
-        Some(next) => arch::task::exit_current(next),
+    match d {
+        Some(d) => {
+            wait_for_sibling(d.wait_for);
+            arch::task::exit_current(d.next)
+        }
         None => panic!("process exit before proc::init"),
     }
 }
 
-/// Timer hook (interrupt context, IF=0).
+/// Timer hook (interrupt context, IF=0), on every CPU.
 fn on_tick() {
-    let next = with_state(|st| {
-        st.ticks += 1;
-        let now = st.ticks;
-        let mut i = 0;
-        while let Some(&(deadline, id, class)) = st.sleepers.get(i) {
-            if deadline <= now {
-                st.sleepers.swap_remove(i);
-                st.sched.make_runnable(id, class);
-            } else {
-                i += 1;
+    let cpu = arch::smp::cpu_index();
+    let me = arch::task::current();
+    let (d, kick) = with_state(|st| {
+        let mut woke = false;
+        if cpu == 0 {
+            st.ticks += 1;
+            let now = st.ticks;
+            let mut i = 0;
+            while let Some(s) = st.sleepers.get(i) {
+                if s.deadline <= now {
+                    let s = st.sleepers.swap_remove(i);
+                    let (q, pinned) = s.pin.map_or((cpu, false), |p| (p, true));
+                    st.sched.make_runnable(q, s.id, s.class, s.dom, pinned);
+                    woke = true;
+                } else {
+                    i += 1;
+                }
             }
         }
-        if st.sched.tick() {
-            Some(st.dispatch(true))
-        } else {
-            None
-        }
+        let kick = if woke { st.idle_cpu(cpu) } else { None };
+        (st.resched(cpu, me, true), kick)
     })
-    .flatten();
-    if let Some(next) = next {
-        let _ = arch::task::switch_to(next);
+    .unwrap_or((None, None));
+    if let Some(k) = kick {
+        arch::smp::send_resched(k);
+    }
+    if let Some(d) = d {
+        run(d);
+    }
+}
+
+/// Reschedule-IPI hook (interrupt context, IF=0).
+fn on_resched() {
+    let cpu = arch::smp::cpu_index();
+    let me = arch::task::current();
+    if let Some(d) = with_state(|st| st.resched(cpu, me, false)).flatten() {
+        run(d);
     }
 }
 

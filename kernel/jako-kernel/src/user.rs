@@ -23,3 +23,7 @@ pub const SYSPROBE: &[u8] = &[
 pub const POKE: &[u8] = &[
     0xc6, 0x07, 0x42, 0x31, 0xc0, 0x31, 0xff, 0x0f, 0x05, 0x0f, 0x0b,
 ];
+
+/// `count(addr)`: increments the `u64` at `addr` forever, never yielding
+/// (`user/count.s`). Used to catch stale TLB entries on other CPUs.
+pub const COUNT: &[u8] = &[0x48, 0xff, 0x07, 0xeb, 0xfb];

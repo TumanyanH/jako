@@ -25,7 +25,7 @@ arch::entry_point!(kernel_main);
 
 /// Frequency of the periodic scheduler tick.
 #[cfg_attr(feature = "test-boot", allow(dead_code))]
-const TICK_HZ: u32 = 1000;
+const TICK_HZ: u32 = proc::TICK_HZ;
 
 fn kernel_main(info: arch::BootInfo) -> ! {
     // `cargo xtask test-boot` checks for this exact line on the serial console.
@@ -60,6 +60,16 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         Ok(nodes) => println!("jako: initramfs mounted ({nodes} inodes)"),
         Err(e) => println!("jako: no initramfs: {e:?}"),
     }
+    let cpus = proc::start_cpus();
+    print!("jako: {cpus} CPU(s) online");
+    for cpu in 0..cpus {
+        if let Some(s) = arch::smp::sibling(cpu)
+            && cpu < s
+        {
+            print!(", SMT {cpu}+{s}");
+        }
+    }
+    println!();
 
     #[cfg(feature = "test-boot")]
     tests::run();

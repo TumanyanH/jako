@@ -311,7 +311,12 @@ stateDiagram-v2
 - Interrupt entry stubs are naked functions (stable Rust) in the arch crate.
 
 ### Scheduler
-- Classes in strict priority: `Interactive > Normal > Background > Speculative`.
+- Classes in strict priority: `Interactive > Normal > Background > Speculative`, across all CPUs.
+- Since M5b there is one run queue per CPU (`jako-core::smp`, ADR-0023/0029):
+  - an idle or lower-class CPU steals higher-class work;
+  - equal-class work rotates across CPUs when a quantum ends;
+  - a task may be pinned to a CPU;
+  - core scheduling keeps speculative work off a CPU whose SMT sibling runs another trust domain, and evicts it when such a sibling starts.
 - Speculative tasks run only when a core has nothing else to run. They are preempted at the next tick or IPI as soon as non-speculative work becomes runnable. Target preemption latency is under 50 µs *(to measure)*.
 - A preempted branch may be parked or dropped, depending on how much progress it made.
 - A **budget governor** issues speculative CPU tokens each period. Tokens shrink to zero on battery below a threshold, under thermal pressure, or when the measured waste ratio exceeds a limit. In QEMU these inputs are simulated, and ACPI battery and thermal support comes later.

@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Multi-CPU scheduler policy: per-CPU run queues, work stealing, and core
-//! scheduling for trust domains (ADR-0023, ARCHITECTURE §8 and §10).
+//! Multi-CPU scheduler policy: per-CPU run queues, work stealing, pinning,
+//! and core scheduling for trust domains (ADR-0023, ARCHITECTURE §8 and §10).
 //!
 //! # Policy
 //! - **Classes:** `Interactive > Normal > Background > Speculative`, strict
 //!   priority **across all CPUs**. A CPU never dispatches a class while a
-//!   strictly higher class is queued anywhere. When a higher class is queued
-//!   only on another CPU, this CPU steals it.
+//!   strictly higher class that it may take is queued anywhere. When a
+//!   higher class is queued only on another CPU, this CPU steals it.
 //! - **Queues:** each CPU has its own queues, round-robin within a class,
 //!   with a per-CPU quantum. Wake-ups go to the CPU the caller names (for
 //!   example the one the thread last ran on).
+//! - **Rotation:** when a task's quantum ends, any same-class task waiting
+//!   on *any* CPU's queue gets a turn before it does. So equal-class work is
+//!   time-sliced across all CPUs, not just within one queue.
+//! - **Pinning:** a task may be pinned to the CPU it is queued on. Other
+//!   CPUs never steal it, so priority is judged per CPU, over the work that
+//!   CPU may take.
+//! - **Idle:** each CPU has its own idle task.
 //! - **Core scheduling:** a `Speculative` task of domain `D` may run on a CPU
 //!   only while its SMT sibling is idle or runs a task of domain `D`. When a
 //!   CPU dispatches a task of domain `E` while its sibling runs speculative
@@ -44,12 +51,21 @@ pub struct Running<Id, Dom> {
     pub class: Class,
     /// Its trust domain.
     pub dom: Dom,
+    /// Bound to this CPU.
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Entry<Id, Dom> {
+    id: Id,
+    dom: Dom,
+    pinned: bool,
 }
 
 /// Result of a scheduling decision on one CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SmpDispatch<Id, Dom> {
-    /// The task to run (the idle task when `class` is `None`).
+    /// The task to run (the CPU's idle task when `class` is `None`).
     pub id: Id,
     /// Its class; `None` for idle.
     pub class: Option<Class>,
@@ -75,27 +91,28 @@ pub struct SmpStats {
 
 #[derive(Debug)]
 struct Cpu<Id, Dom> {
-    queues: [VecDeque<(Id, Dom)>; 4],
+    queues: [VecDeque<Entry<Id, Dom>>; 4],
     current: Option<Running<Id, Dom>>,
     /// The current speculative task must leave (core scheduling).
     evicting: bool,
     left: u32,
     sibling: Option<usize>,
+    idle: Id,
 }
 
 /// Per-CPU run queues for `cpus` CPUs.
 #[derive(Debug)]
 pub struct SmpScheduler<Id, Dom> {
     cpus: Vec<Cpu<Id, Dom>>,
-    idle: Id,
     quantum: u32,
     stats: SmpStats,
 }
 
 impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
-    /// A scheduler for `cpus` CPUs (at least 1) that runs `idle` when
-    /// nothing is runnable. A task keeps its CPU for `quantum` ticks before
-    /// others of its class on that CPU get a turn.
+    /// A scheduler for `cpus` CPUs (at least 1). Every CPU runs `idle` when
+    /// nothing is runnable, until [`Self::set_idle`] gives it its own. A
+    /// task keeps its CPU for `quantum` ticks before others of its class on
+    /// that CPU get a turn.
     pub fn new(cpus: usize, idle: Id, quantum: u32) -> Self {
         let quantum = quantum.max(1);
         let cpus = (0..cpus.max(1))
@@ -110,11 +127,11 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
                 evicting: false,
                 left: quantum,
                 sibling: None,
+                idle,
             })
             .collect();
         Self {
             cpus,
-            idle,
             quantum,
             stats: SmpStats::default(),
         }
@@ -131,6 +148,23 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
         if let Some(c) = self.cpus.get_mut(b) {
             c.sibling = Some(a);
         }
+    }
+
+    /// The SMT sibling of `cpu`, if one was declared.
+    pub fn sibling(&self, cpu: usize) -> Option<usize> {
+        self.cpus.get(cpu).and_then(|c| c.sibling)
+    }
+
+    /// Set the idle task of `cpu`.
+    pub fn set_idle(&mut self, cpu: usize, id: Id) {
+        if let Some(c) = self.cpus.get_mut(cpu) {
+            c.idle = id;
+        }
+    }
+
+    /// The idle task of `cpu`.
+    pub fn idle(&self, cpu: usize) -> Option<Id> {
+        self.cpus.get(cpu).map(|c| c.idle)
     }
 
     /// Number of CPUs.
@@ -153,11 +187,17 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
         self.cpus.get(cpu).is_some_and(|c| c.evicting)
     }
 
-    /// Declare that `id` is already running on `cpu` (a boot thread).
-    pub fn set_current(&mut self, cpu: usize, id: Id, class: Class, dom: Dom) {
+    /// Declare that `id` is already running on `cpu` (a boot thread),
+    /// pinned to it or not.
+    pub fn set_current(&mut self, cpu: usize, id: Id, class: Class, dom: Dom, pinned: bool) {
         let quantum = self.quantum;
         if let Some(c) = self.cpus.get_mut(cpu) {
-            c.current = Some(Running { id, class, dom });
+            c.current = Some(Running {
+                id,
+                class,
+                dom,
+                pinned,
+            });
             c.evicting = false;
             c.left = quantum;
         }
@@ -177,7 +217,7 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
         self.cpus.iter().enumerate().find_map(|(i, c)| {
             if c.current.is_some_and(|r| r.id == id) {
                 Some((i, true))
-            } else if c.queues.iter().any(|q| q.iter().any(|&(x, _)| x == id)) {
+            } else if c.queues.iter().any(|q| q.iter().any(|e| e.id == id)) {
                 Some((i, false))
             } else {
                 None
@@ -185,9 +225,9 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
         })
     }
 
-    /// Make `id` runnable on `cpu`'s queue. No-op if it is already queued
-    /// or running anywhere.
-    pub fn make_runnable(&mut self, cpu: usize, id: Id, class: Class, dom: Dom) {
+    /// Make `id` runnable on `cpu`'s queue, pinned to `cpu` or not. No-op
+    /// if it is already queued or running anywhere.
+    pub fn make_runnable(&mut self, cpu: usize, id: Id, class: Class, dom: Dom, pinned: bool) {
         if self.locate(id).is_some() {
             return;
         }
@@ -197,7 +237,7 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
             .get_mut(cpu)
             .and_then(|c| c.queues.get_mut(class as usize))
         {
-            q.push_back((id, dom));
+            q.push_back(Entry { id, dom, pinned });
         }
     }
 
@@ -207,7 +247,7 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
         let mut was_running = None;
         for (i, c) in self.cpus.iter_mut().enumerate() {
             for q in &mut c.queues {
-                q.retain(|&(x, _)| x != id);
+                q.retain(|e| e.id != id);
             }
             if c.current.is_some_and(|r| r.id == id) {
                 c.current = None;
@@ -230,27 +270,37 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
     }
 
     /// The first task of `class` that `cpu` may take: the local queue first,
-    /// then the other CPUs in order. Returns `(queue cpu, index)`.
+    /// then other CPUs' unpinned tasks in order. Returns `(queue cpu, index)`.
     fn find(&self, cpu: usize, class: Class) -> Option<(usize, usize)> {
-        let n = self.cpus.len();
-        (0..n).map(|k| (cpu + k) % n).find_map(|q| {
-            let queue = self.cpus.get(q)?.queues.get(class as usize)?;
-            if class == Class::Speculative {
-                queue
-                    .iter()
-                    .position(|&(_, d)| self.spec_allowed(cpu, d))
-                    .map(|i| (q, i))
-            } else {
-                (!queue.is_empty()).then_some((q, 0))
-            }
-        })
+        self.find_avoiding(cpu, class, None)
     }
 
-    /// Whether a strictly higher class than `class` is queued on any CPU.
-    fn higher_queued(&self, class: Class) -> bool {
-        self.cpus
+    /// Like [`Self::find`], but prefers any other task to `avoid` (the task
+    /// that just used up its quantum on `cpu`).
+    fn find_avoiding(&self, cpu: usize, class: Class, avoid: Option<Id>) -> Option<(usize, usize)> {
+        let n = self.cpus.len();
+        let search = |allow_avoided: bool| {
+            (0..n).map(|k| (cpu + k) % n).find_map(|q| {
+                let queue = self.cpus.get(q)?.queues.get(class as usize)?;
+                queue
+                    .iter()
+                    .position(|e| {
+                        (allow_avoided || Some(e.id) != avoid)
+                            && (q == cpu || !e.pinned)
+                            && (class != Class::Speculative || self.spec_allowed(cpu, e.dom))
+                    })
+                    .map(|i| (q, i))
+            })
+        };
+        search(false).or_else(|| avoid.and_then(|_| search(true)))
+    }
+
+    /// Whether `cpu` may take queued work of a strictly higher class than `class`.
+    fn higher_takeable(&self, cpu: usize, class: Class) -> bool {
+        Class::ALL
             .iter()
-            .any(|c| c.queues.iter().take(class as usize).any(|q| !q.is_empty()))
+            .take(class as usize)
+            .any(|&k| self.find(cpu, k).is_some())
     }
 
     /// Whether `cpu` should reschedule now.
@@ -262,11 +312,8 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
             None => Class::ALL.iter().any(|&k| self.find(cpu, k).is_some()),
             Some(r) => {
                 c.evicting
-                    || self.higher_queued(r.class)
-                    || (c.left == 0
-                        && c.queues
-                            .get(r.class as usize)
-                            .is_some_and(|q| !q.is_empty()))
+                    || self.higher_takeable(cpu, r.class)
+                    || (c.left == 0 && self.find(cpu, r.class).is_some())
             }
         }
     }
@@ -285,30 +332,33 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
     /// task goes back to the tail of `cpu`'s queue (preemption or yield);
     /// otherwise it is dropped from scheduling (blocked or exited).
     pub fn schedule(&mut self, cpu: usize, keep_current: bool) -> SmpDispatch<Id, Dom> {
-        let idle = SmpDispatch {
-            id: self.idle,
-            class: None,
-            dom: None,
-            stolen_from: None,
-            wait_for: None,
-        };
+        let cpu = cpu.min(self.cpus.len() - 1);
         let quantum = self.quantum;
-        let Some(c) = self.cpus.get_mut(cpu) else {
-            return idle;
+        // `cpus` is never empty and `cpu` is clamped, so this always succeeds.
+        let Some(idle) = self.idle(cpu) else {
+            unreachable_idle()
         };
-        if let Some(r) = c.current.take()
-            && keep_current
-            && let Some(q) = c.queues.get_mut(r.class as usize)
-        {
-            q.push_back((r.id, r.dom));
+        let mut requeued = None;
+        if let Some(c) = self.cpus.get_mut(cpu) {
+            if let Some(r) = c.current.take()
+                && keep_current
+                && let Some(q) = c.queues.get_mut(r.class as usize)
+            {
+                q.push_back(Entry {
+                    id: r.id,
+                    dom: r.dom,
+                    pinned: r.pinned,
+                });
+                requeued = Some(r.id);
+            }
+            c.evicting = false;
         }
-        c.evicting = false;
 
         for class in Class::ALL {
-            let Some((qcpu, index)) = self.find(cpu, class) else {
+            let Some((qcpu, index)) = self.find_avoiding(cpu, class, requeued) else {
                 continue;
             };
-            let Some((id, dom)) = self
+            let Some(Entry { id, dom, pinned }) = self
                 .cpus
                 .get_mut(qcpu)
                 .and_then(|c| c.queues.get_mut(class as usize))
@@ -316,7 +366,7 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
             else {
                 continue;
             };
-            if self.higher_queued(class) {
+            if self.higher_takeable(cpu, class) {
                 self.stats.sched.priority_violations += 1;
             }
             if let Some(n) = self.stats.sched.dispatches.get_mut(class as usize) {
@@ -342,7 +392,12 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
                 wait_for = Some(s);
             }
             if let Some(c) = self.cpus.get_mut(cpu) {
-                c.current = Some(Running { id, class, dom });
+                c.current = Some(Running {
+                    id,
+                    class,
+                    dom,
+                    pinned,
+                });
                 c.left = quantum;
             }
             return SmpDispatch {
@@ -354,7 +409,21 @@ impl<Id: Copy + Eq, Dom: Copy + Eq> SmpScheduler<Id, Dom> {
             };
         }
         self.stats.sched.idle_dispatches += 1;
-        idle
+        SmpDispatch {
+            id: idle,
+            class: None,
+            dom: None,
+            stolen_from: None,
+            wait_for: None,
+        }
+    }
+}
+
+/// Never reached: the scheduler always has at least one CPU.
+#[cold]
+fn unreachable_idle() -> ! {
+    loop {
+        core::hint::spin_loop();
     }
 }
 
@@ -370,8 +439,8 @@ mod tests {
     #[test]
     fn idle_cpu_steals_higher_class_work() {
         let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(2, IDLE, 10);
-        s.make_runnable(0, 1, Class::Normal, 0);
-        s.make_runnable(0, 2, Class::Normal, 0);
+        s.make_runnable(0, 1, Class::Normal, 0, false);
+        s.make_runnable(0, 2, Class::Normal, 0, false);
         assert_eq!(s.schedule(0, false).id, 1);
         assert!(s.needs_resched(1));
         let d = s.schedule(1, false);
@@ -380,13 +449,63 @@ mod tests {
     }
 
     #[test]
+    fn pinned_tasks_are_never_stolen() {
+        let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(2, IDLE, 10);
+        s.set_idle(1, 100);
+        s.make_runnable(0, 1, Class::Normal, 0, false);
+        s.make_runnable(0, 2, Class::Interactive, 0, true);
+        assert_eq!(s.schedule(0, false).id, 2);
+        assert_eq!(s.schedule(1, false).id, 1);
+        s.make_runnable(0, 3, Class::Interactive, 0, true);
+        // CPU 1 cannot take the pinned Interactive task, so its Normal task
+        // is not preempted for it, and it does not steal it when it idles.
+        assert!(!s.needs_resched(1));
+        let d = s.schedule(1, false);
+        assert_eq!((d.id, d.class), (100, None));
+        // A pinned task keeps its pin across preemption.
+        s.schedule(0, true);
+        assert_eq!(s.locate(2), Some((0, false)));
+        assert_eq!(s.schedule(1, false).class, None);
+    }
+
+    #[test]
+    fn same_class_work_rotates_across_cpus() {
+        // 3 Normal tasks on 2 CPUs: each must get about a third of the CPU
+        // time, not "two run forever, one waits".
+        let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(2, IDLE, 2);
+        for id in 1..=3 {
+            s.make_runnable(0, id, Class::Normal, 0, false);
+        }
+        for cpu in 0..2 {
+            s.schedule(cpu, false);
+        }
+        let mut time = [0u32; 4];
+        for _ in 0..300 {
+            for cpu in 0..2 {
+                if let Some(r) = s.current(cpu) {
+                    time[r.id as usize] += 1;
+                }
+                if s.tick(cpu) {
+                    s.schedule(cpu, true);
+                }
+            }
+        }
+        // 600 CPU-ticks in all; a fair share is 200 each.
+        assert!(
+            time[1..].iter().all(|&t| (150..=250).contains(&t)),
+            "{time:?}"
+        );
+        assert_eq!(s.stats().sched.priority_violations, 0);
+    }
+
+    #[test]
     fn speculative_yields_to_remote_normal_work() {
         let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(2, IDLE, 10);
-        s.make_runnable(1, 9, Class::Speculative, 0);
+        s.make_runnable(1, 9, Class::Speculative, 0, false);
         assert_eq!(s.schedule(1, false).id, 9);
         // Normal work queued on CPU 0, which is busy: CPU 1 must take it.
-        s.make_runnable(0, 1, Class::Normal, 0);
-        s.make_runnable(0, 2, Class::Normal, 0);
+        s.make_runnable(0, 1, Class::Normal, 0, false);
+        s.make_runnable(0, 2, Class::Normal, 0, false);
         assert_eq!(s.schedule(0, false).id, 1);
         assert!(s.needs_resched(1));
         let d = s.schedule(1, true);
@@ -398,13 +517,13 @@ mod tests {
     fn speculation_waits_for_an_idle_or_same_domain_sibling() {
         let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(2, IDLE, 10);
         s.set_siblings(0, 1);
-        s.make_runnable(0, 1, Class::Normal, 7);
+        s.make_runnable(0, 1, Class::Normal, 7, false);
         assert_eq!(s.schedule(0, false).id, 1);
         // Domain 8's speculation may not run next to domain 7.
-        s.make_runnable(1, 2, Class::Speculative, 8);
+        s.make_runnable(1, 2, Class::Speculative, 8, false);
         assert_eq!(s.schedule(1, false).class, None);
         // Domain 7's may.
-        s.make_runnable(1, 3, Class::Speculative, 7);
+        s.make_runnable(1, 3, Class::Speculative, 7, false);
         assert_eq!(s.schedule(1, false).id, 3);
     }
 
@@ -412,9 +531,9 @@ mod tests {
     fn dispatch_next_to_foreign_speculation_evicts_it() {
         let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(2, IDLE, 10);
         s.set_siblings(0, 1);
-        s.make_runnable(1, 9, Class::Speculative, 1);
+        s.make_runnable(1, 9, Class::Speculative, 1, false);
         assert_eq!(s.schedule(1, false).id, 9);
-        s.make_runnable(0, 5, Class::Normal, 2);
+        s.make_runnable(0, 5, Class::Normal, 2, false);
         let d = s.schedule(0, false);
         assert_eq!((d.id, d.wait_for), (5, Some(1)));
         assert!(s.is_evicting(1) && s.needs_resched(1));
@@ -427,18 +546,19 @@ mod tests {
     #[test]
     fn remove_reports_the_running_cpu() {
         let mut s: SmpScheduler<u32, u8> = SmpScheduler::new(3, IDLE, 1);
-        s.make_runnable(2, 4, Class::Background, 0);
+        s.make_runnable(2, 4, Class::Background, 0, false);
         s.schedule(2, false);
         assert_eq!(s.remove(4), Some(2));
         assert_eq!(s.locate(4), None);
-        s.make_runnable(1, 4, Class::Background, 0);
+        s.make_runnable(1, 4, Class::Background, 0, false);
         assert_eq!(s.remove(4), None);
     }
 
-    /// Random operations on 4 CPUs (two SMT pairs) and 3 domains, checking
-    /// after each one:
+    /// Random operations on 4 CPUs (two SMT pairs), 3 domains and random
+    /// pinning, checking after each one:
     /// - every live task is in exactly one place, and none is lost;
-    /// - a dispatch is of the highest class queued anywhere;
+    /// - a dispatch is of the highest class the CPU may take;
+    /// - pinned tasks never move;
     /// - a non-evicting CPU never runs speculative work next to another
     ///   domain;
     /// - the violation counter stays 0.
@@ -449,6 +569,7 @@ mod tests {
         s.set_siblings(0, 1);
         s.set_siblings(2, 3);
         let mut live: BTreeSet<u32> = BTreeSet::new();
+        let mut pin: [Option<usize>; 17] = [None; 17];
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = || {
             seed ^= seed << 13;
@@ -463,7 +584,11 @@ mod tests {
                 0 | 1 => {
                     let class = Class::ALL[(next() % 4) as usize];
                     let dom = (next() % 3) as u8;
-                    s.make_runnable(cpu, id, class, dom);
+                    let pinned = next() % 4 == 0;
+                    if s.locate(id).is_none() {
+                        pin[id as usize] = pinned.then_some(cpu);
+                    }
+                    s.make_runnable(cpu, id, class, dom, pinned);
                     live.insert(id);
                 }
                 2 => {
@@ -483,31 +608,35 @@ mod tests {
                     let d = s.schedule(cpu, keep);
                     match d.class {
                         Some(k) => assert!(
-                            !s.higher_queued(k),
-                            "step {step}: dispatched {k:?} with higher work queued"
+                            !s.higher_takeable(cpu, k),
+                            "step {step}: dispatched {k:?} with higher work takeable"
                         ),
                         None => {
-                            for k in [Class::Interactive, Class::Normal, Class::Background] {
-                                assert_eq!(
-                                    s.runnable_in(k),
-                                    0,
-                                    "step {step}: idle with {k:?} queued"
+                            for k in Class::ALL {
+                                assert!(
+                                    s.find(cpu, k).is_none(),
+                                    "step {step}: idle with {k:?} takeable"
                                 );
                             }
-                            assert!(s.find(cpu, Class::Speculative).is_none());
                         }
                     }
                 }
             }
-            // Every live task is in exactly one place.
+            // Every live task is in exactly one place; pinned ones stay put.
             let mut seen = [0u32; 17];
-            for c in &s.cpus {
+            for (i, c) in s.cpus.iter().enumerate() {
                 if let Some(r) = c.current {
                     seen[r.id as usize] += 1;
+                    if let Some(p) = pin[r.id as usize] {
+                        assert_eq!(p, i, "step {step}: pinned task {} moved", r.id);
+                    }
                 }
                 for q in &c.queues {
-                    for &(x, _) in q {
-                        seen[x as usize] += 1;
+                    for e in q {
+                        seen[e.id as usize] += 1;
+                        if let Some(p) = pin[e.id as usize] {
+                            assert_eq!(p, i, "step {step}: pinned task {} moved", e.id);
+                        }
                     }
                 }
             }

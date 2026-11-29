@@ -137,8 +137,10 @@ fn for_each_user_leaf(
     Ok(())
 }
 
-/// Make the page behind `e` privately writable if it is COW. Callers hold `LOCK`.
-fn break_cow(e: *mut u64, virt: u64) -> Result<(), MapError> {
+/// Make the page behind `e` (page `virt` of the space rooted at `root`)
+/// privately writable if it is COW, and flush the old translation on every
+/// CPU that has the space loaded. Callers hold `LOCK`.
+fn break_cow(root: u64, e: *mut u64, virt: u64) -> Result<(), MapError> {
     let value = read(e);
     if !Flags(value).contains(Flags::COW) {
         return Ok(());
@@ -166,7 +168,7 @@ fn break_cow(e: *mut u64, virt: u64) -> Result<(), MapError> {
         write(e, copy | flags.0);
         let _ = ref_dec(phys); // was > 1, so it can't reach 0 here
     }
-    crate::cpu::invlpg(virt);
+    crate::smp::flush_user_page(root, virt);
     Ok(())
 }
 
@@ -180,7 +182,7 @@ pub(crate) fn handle_cow_fault(addr: u64) -> bool {
     let page = addr & !(PAGE_SIZE - 1);
     let _guard = LOCK.lock();
     match walk_in(active_root(), page, false, true) {
-        Ok(e) if Flags(read(e)).contains(Flags::COW) => break_cow(e, page).is_ok(),
+        Ok(e) if Flags(read(e)).contains(Flags::COW) => break_cow(active_root(), e, page).is_ok(),
         _ => false,
     }
 }
@@ -264,7 +266,7 @@ impl AddressSpace {
                 return Err(MapError::Denied);
             }
             if access.is_write() {
-                break_cow(e, page)?;
+                break_cow(self.inner.root, e, page)?;
             }
             let phys = read(e) & ADDR_MASK;
             f(
@@ -368,10 +370,9 @@ impl AddressSpace {
                 Ok(())
             })?;
         }
-        if self.is_active() {
-            // Parent mappings lost write permission: flush the whole TLB.
-            crate::cpu::reload_cr3();
-        }
+        // Parent mappings lost write permission: flush them on every CPU
+        // that has this space loaded.
+        crate::smp::flush_user_all(self.inner.root);
         Ok(child)
     }
 }

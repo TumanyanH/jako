@@ -6,7 +6,7 @@
 //! `panic!`, which ends in the kernel's panic handler.
 
 use crate::gdt::{DOUBLE_FAULT_IST, DescriptorTablePointer, KERNEL_CS};
-use crate::sync::{BootCell, IrqSpinLock};
+use crate::sync::{BootCell, IrqSpinLock, Once};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,8 +90,15 @@ global_asm!(
     .endr
 
     .global jako_trap_common
+    .global jako_trap_common_kernel_gs
     .global jako_trap_return
+    // Entered from user mode (CS RPL 3, at [rsp + 24] above vector, error
+    // code and RIP): switch to the kernel GS base.
     jako_trap_common:
+        test qword ptr [rsp + 24], 3
+        jz jako_trap_common_kernel_gs
+        swapgs
+    jako_trap_common_kernel_gs:
         push r15
         push r14
         push r13
@@ -127,6 +134,11 @@ global_asm!(
         pop r14
         pop r15
         add rsp, 16
+        // Returning to user mode (CS at [rsp + 8]): restore the user GS base.
+        test qword ptr [rsp + 8], 3
+        jz 2f
+        swapgs
+    2:
         iretq
 
     .section .rodata.jako_traps, "a"
@@ -179,7 +191,7 @@ const EMPTY: IdtEntry = IdtEntry {
 
 static IDT: BootCell<[IdtEntry; 256]> = BootCell::new([EMPTY; 256]);
 
-/// Install the IDT. Called once from `boot::init`, after the GDT.
+/// Fill and load the IDT. Called once from `boot::init`, after the GDT.
 pub(crate) fn init() {
     let idt = IDT.as_ptr();
     // SAFETY: `jako_trap_table` is an immutable, fully initialized table
@@ -203,6 +215,12 @@ pub(crate) fn init() {
         // is not loaded yet.
         unsafe { (*idt)[vector] = entry };
     }
+    load_idt();
+}
+
+/// Load the (shared, already filled) IDT on the calling CPU.
+pub(crate) fn load_idt() {
+    let idt = IDT.as_ptr();
     let pointer = DescriptorTablePointer {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: idt as u64,
@@ -278,18 +296,20 @@ pub struct Hooks {
     pub syscall: fn(&mut SyscallFrame<'_>),
     /// For unresolvable user faults. Must not return to the faulting code.
     pub user_fault: fn(&UserFault) -> !,
+    /// After a reschedule IPI (and its EOI). May switch threads.
+    pub resched: fn(),
 }
 
-static HOOKS: IrqSpinLock<Option<Hooks>> = IrqSpinLock::new(None);
+static HOOKS: Once<Hooks> = Once::new();
 
-/// Install the kernel's hooks. Call before enabling interrupts or starting
-/// user threads.
+/// Install the kernel's hooks, once. Call before enabling interrupts,
+/// starting user threads or other CPUs. Later calls are ignored.
 pub fn set_hooks(hooks: Hooks) {
-    *HOOKS.lock() = Some(hooks);
+    HOOKS.set(hooks);
 }
 
 fn hooks() -> Option<Hooks> {
-    HOOKS.try_lock_for(1000).and_then(|g| *g)
+    HOOKS.get().copied()
 }
 
 /// Hook called on a double fault instead of panicking (used by boot tests).
@@ -301,10 +321,9 @@ pub fn set_double_fault_hook(hook: fn(&ExceptionInfo) -> !) {
     *DOUBLE_FAULT_HOOK.lock() = Some(hook);
 }
 
-/// Whether `addr` lies inside the double-fault IST stack.
+/// Whether `addr` lies inside the calling CPU's double-fault IST stack.
 pub fn on_double_fault_stack(addr: u64) -> bool {
-    let top = crate::gdt::stack_top(&crate::gdt::DOUBLE_FAULT_STACK);
-    let bottom = crate::gdt::DOUBLE_FAULT_STACK.as_ptr() as u64;
+    let (bottom, top) = crate::percpu::this().df_stack();
     (bottom..top).contains(&addr)
 }
 
@@ -400,6 +419,16 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
             crate::apic::end_of_interrupt();
             if let Some(h) = hooks() {
                 (h.timer_tick)();
+            }
+        }
+        v if v == u64::from(crate::smp::XCALL_VECTOR) => {
+            crate::smp::service();
+            crate::apic::end_of_interrupt();
+        }
+        v if v == u64::from(crate::smp::RESCHED_VECTOR) => {
+            crate::apic::end_of_interrupt();
+            if let Some(h) = hooks() {
+                (h.resched)();
             }
         }
         v if v == u64::from(SPURIOUS_VECTOR) => {} // no EOI for spurious

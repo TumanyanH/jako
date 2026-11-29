@@ -84,6 +84,26 @@ const TESTS: &[Test] = &[
         "m5_analyzer_service_verifies_a_manifest",
         analyzer_service_verifies_a_manifest,
     ),
+    (
+        "m5b_every_cpu_answers_cross_calls",
+        every_cpu_answers_cross_calls,
+    ),
+    (
+        "m5b_kernel_unmap_is_shot_down_on_every_cpu",
+        kernel_unmap_is_shot_down_on_every_cpu,
+    ),
+    (
+        "m5b_snapshot_of_a_running_space_is_shot_down",
+        snapshot_of_a_running_space_is_shot_down,
+    ),
+    (
+        "m5b_concurrent_wasm_runs_migrate_and_release_frames",
+        concurrent_wasm_runs_migrate_and_release_frames,
+    ),
+    (
+        "m5b_core_scheduling_keeps_domains_apart",
+        core_scheduling_keeps_domains_apart,
+    ),
 ];
 
 /// Run all tests, then the stack-overflow test, which ends the boot.
@@ -298,40 +318,42 @@ fn stop_and_collect(id: ThreadId) -> Option<proc::Process> {
     proc::collect(id)
 }
 
+/// More spinners than CPUs, so every CPU has to time-slice.
 fn two_processes_preempted_round_robin() -> TestResult {
-    let (a, b) = with_scheduler(|| {
-        let a = spawn(user::SPIN, 0, Class::Normal)?;
-        let b = spawn(user::SPIN, 0, Class::Normal)?;
+    let n = arch::smp::cpu_count() + 1;
+    let procs = with_scheduler(|| {
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            ids.push(spawn(user::SPIN, 0, Class::Normal)?);
+        }
         proc::sleep_ticks(300);
-        Ok::<_, String>((stop_and_collect(a), stop_and_collect(b)))
+        Ok::<_, String>(ids.into_iter().map(stop_and_collect).collect::<Vec<_>>())
     })?;
-    let (a, b) = (
-        a.ok_or("process a vanished")?,
-        b.ok_or("process b vanished")?,
-    );
-    print!(
-        "(a: {} reports/{} slices, b: {} reports/{} slices) ",
-        a.progress, a.dispatches, b.progress, b.dispatches
-    );
-    ensure!(
-        matches!(a.exit, Some((ExitReason::Killed, _))),
-        "a ended unexpectedly: {:?}",
-        a.exit
-    );
-    ensure!(
-        matches!(b.exit, Some((ExitReason::Killed, _))),
-        "b ended unexpectedly: {:?}",
-        b.exit
-    );
-    ensure!(
-        a.progress >= 3 && b.progress >= 3,
-        "both must make progress"
-    );
-    // Neither program ever yields, so several slices each means preemption works.
-    ensure!(
-        a.dispatches >= 5 && b.dispatches >= 5,
-        "both must be time-sliced repeatedly"
-    );
+    print!("(");
+    for (i, p) in procs.iter().enumerate() {
+        let p = p.as_ref().ok_or("a process vanished")?;
+        print!(
+            "{}{}: {} reports/{} slices",
+            if i == 0 { "" } else { ", " },
+            (b'a' + i as u8) as char,
+            p.progress,
+            p.dispatches
+        );
+    }
+    print!(") ");
+    for p in procs.iter().flatten() {
+        ensure!(
+            matches!(p.exit, Some((ExitReason::Killed, _))),
+            "a spinner ended unexpectedly: {:?}",
+            p.exit
+        );
+        ensure!(p.progress >= 3, "every spinner must make progress");
+        // No program ever yields, so several slices each means preemption works.
+        ensure!(
+            p.dispatches >= 5,
+            "every spinner must be time-sliced repeatedly"
+        );
+    }
     Ok(())
 }
 
@@ -447,33 +469,47 @@ fn user_write_breaks_cow() -> TestResult {
     Ok(())
 }
 
+/// One Normal task per CPU keeps every CPU busy, so the speculative task
+/// may not run until a Normal one has exited (on SMP it may run on any CPU
+/// that is otherwise idle; that is the point of the class).
 fn speculative_never_runs_while_normal_runnable() -> TestResult {
     let violations_before = proc::sched_stats().priority_violations;
-    let (normal, spec) = with_scheduler(|| -> Result<_, String> {
+    let n = arch::smp::cpu_count();
+    let (normals, spec) = with_scheduler(|| -> Result<_, String> {
         // Long enough (~100 ms) to span many quanta and wake-ups of this
         // thread, so FIFO order alone could not make the test pass.
-        let normal = spawn(user::SPIN, 300, Class::Normal)?;
+        let mut normals = Vec::new();
+        for _ in 0..n {
+            normals.push(spawn(user::SPIN, 300, Class::Normal)?);
+        }
         let spec = spawn(user::SPIN, 0, Class::Speculative)?;
-        let reason = wait_exit(normal, 3000);
-        ensure!(
-            matches!(reason, Some(ExitReason::Exited(0))),
-            "normal task ended with {reason:?}"
-        );
-        proc::sleep_ticks(100); // now the speculative task should get the CPU
-        Ok((stop_and_collect(normal), stop_and_collect(spec)))
+        for &normal in &normals {
+            let reason = wait_exit(normal, 3000);
+            ensure!(
+                matches!(reason, Some(ExitReason::Exited(0))),
+                "normal task ended with {reason:?}"
+            );
+        }
+        proc::sleep_ticks(100); // now the speculative task should get a CPU
+        let normals: Vec<_> = normals.into_iter().map(stop_and_collect).collect();
+        Ok((normals, stop_and_collect(spec)))
     })?;
-    let (normal, spec) = (
-        normal.ok_or("normal task vanished")?,
-        spec.ok_or("spec task vanished")?,
-    );
-    let normal_exit = normal
-        .exit
-        .map(|(_, t)| t)
-        .ok_or("normal exit tick missing")?;
+    let spec = spec.ok_or("spec task vanished")?;
+    let mut normal_exit = u64::MAX;
+    for normal in normals {
+        let normal = normal.ok_or("normal task vanished")?;
+        let t = normal
+            .exit
+            .map(|(_, t)| t)
+            .ok_or("normal exit tick missing")?;
+        normal_exit = normal_exit.min(t);
+    }
     let spec_first = spec
         .first_dispatch_tick
         .ok_or("speculative task never ran")?;
-    print!("(normal exited at tick {normal_exit}, speculative first ran at {spec_first}) ");
+    print!(
+        "({n} normal, first exited at tick {normal_exit}; speculative first ran at {spec_first}) "
+    );
     ensure!(
         spec_first >= normal_exit,
         "speculative ran at tick {spec_first} while normal was runnable"
@@ -732,6 +768,192 @@ fn fuel_exhaustion_terminates_cleanly() -> TestResult {
     ensure!(
         refs_after == refs_before,
         "user frames leaked: {refs_before} -> {refs_after}"
+    );
+    Ok(())
+}
+
+// ---- M5b: SMP ------------------------------------------------------------
+
+fn every_cpu_answers_cross_calls() -> TestResult {
+    let n = arch::smp::cpu_count();
+    print!("({n} CPUs) ");
+    ensure!(
+        n == arch::smp::detected_cpus(),
+        "{n} of {} CPUs came online",
+        arch::smp::detected_cpus()
+    );
+    ensure!(arch::smp::ping_all(), "a CPU did not answer a cross-call");
+    Ok(())
+}
+
+/// Every other CPU reads a kernel page (caching its translation), the page
+/// is unmapped, and then every CPU must fault on it: a stale TLB entry
+/// would still read the old byte.
+fn kernel_unmap_is_shot_down_on_every_cpu() -> TestResult {
+    if arch::smp::cpu_count() == 1 {
+        print!("(1 CPU, skipped) ");
+        return Ok(());
+    }
+    let stack = arch::mm::stack::KernelStack::new(1).map_err(|e| alloc::format!("{e:?}"))?;
+    let addr = stack.bottom();
+    let before = arch::smp::probe_on_others(addr);
+    ensure!(
+        before.iter().flatten().all(|r| *r == Ok(0)),
+        "mapped page did not read on every CPU: {before:?}"
+    );
+    let readers = before.iter().flatten().count();
+    drop(stack); // unmaps the page: a shootdown to every CPU
+    let after = arch::smp::probe_on_others(addr);
+    print!("({readers} CPUs read it) ");
+    ensure!(
+        after.iter().flatten().all(|r| r.is_err()),
+        "a CPU still reads the unmapped page: {after:?}"
+    );
+    ensure!(
+        arch::mm::probe_read_u8(addr).is_err(),
+        "the unmapping CPU still reads it"
+    );
+    Ok(())
+}
+
+/// A program increments a counter on another CPU while this CPU snapshots
+/// its address space. The snapshot makes the page copy-on-write, so from
+/// then on the program's writes must go to a private copy and the
+/// snapshot's value must stay frozen. A stale writable TLB entry on the
+/// program's CPU would keep writing into the shared frame.
+fn snapshot_of_a_running_space_is_shot_down() -> TestResult {
+    if arch::smp::cpu_count() == 1 {
+        print!("(1 CPU, skipped) ");
+        return Ok(());
+    }
+    let read_u64 = |space: &AddressSpace| -> Result<u64, String> {
+        let bytes = read_data(space, 8)?;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes);
+        Ok(u64::from_le_bytes(b))
+    };
+    let space = AddressSpace::new().map_err(|e| alloc::format!("{e:?}"))?;
+    space
+        .map_zeroed(DATA, UserPerms::READ_WRITE)
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    proc::load(&space, user::COUNT).map_err(|e| alloc::format!("{e:?}"))?;
+    let result = with_scheduler(|| -> Result<_, String> {
+        let id = proc::spawn_in(space.clone(), DATA, Class::Normal)
+            .map_err(|e| alloc::format!("{e:?}"))?;
+        // Busy-wait (this thread keeps CPU 0) until it counts elsewhere.
+        let deadline = arch::timer::now_ns() + 1_000_000_000;
+        while read_u64(&space)? < 1_000_000 && arch::timer::now_ns() < deadline {
+            core::hint::spin_loop();
+        }
+        let running = read_u64(&space)?;
+        let child = space.snapshot().map_err(|e| alloc::format!("{e:?}"))?;
+        let frozen = read_u64(&child)?;
+        arch::timer::busy_wait_ns(50_000_000);
+        let frozen_later = read_u64(&child)?;
+        let parent_later = read_u64(&space)?;
+        let _ = stop_and_collect(id);
+        Ok((running, frozen, frozen_later, parent_later))
+    });
+    let (running, frozen, frozen_later, parent_later) = result?;
+    print!("(counter {running} -> snapshot {frozen}, parent went on to {parent_later}) ");
+    ensure!(running >= 1_000_000, "the counter never ran on another CPU");
+    ensure!(
+        frozen_later == frozen,
+        "snapshot changed from {frozen} to {frozen_later}: a CPU kept a stale TLB entry"
+    );
+    ensure!(
+        parent_later > frozen,
+        "the program stopped counting after the snapshot"
+    );
+    Ok(())
+}
+
+/// Eight WASM runs at once on all CPUs: each produces its exact output, and
+/// every frame comes back. Frames the kernel heap turns into slabs stay
+/// with the heap, and kernel-half page tables (new kernel-stack slots) are
+/// kept for good, so both count as returned.
+fn concurrent_wasm_runs_migrate_and_release_frames() -> TestResult {
+    const RUNS: usize = 8;
+    let runtime = vfs::read_file("/sbin/wasmrt").ok_or("no /sbin/wasmrt in the initramfs")?;
+    let free_before = arch::mm::free_frame_count();
+    let slabs_before = arch::mm::heap::stats().slab_frames as u64;
+    let tables_before = arch::mm::paging::kernel_table_frames();
+    let refs_before = arch::mm::referenced_frames();
+    let steals_before = proc::smp_stats().steals;
+    let outputs = with_scheduler(|| -> Result<Vec<Vec<u8>>, String> {
+        let mut ids = Vec::new();
+        for _ in 0..RUNS {
+            ids.push(
+                proc::spawn_elf(runtime, "/bin/hello.wasm", Class::Normal)
+                    .map_err(|e| alloc::format!("spawn_elf: {e:?}"))?,
+            );
+        }
+        let mut outputs = Vec::new();
+        for id in ids {
+            let exit = wait_exit(id, 60_000).ok_or("a run did not finish within 60 s")?;
+            let p = proc::collect(id).ok_or("process record vanished")?;
+            ensure!(exit == ExitReason::Exited(0), "a run ended with {exit:?}");
+            outputs.push(p.output);
+        }
+        Ok(outputs)
+    })?;
+    let steals = proc::smp_stats().steals - steals_before;
+    print!("({RUNS} runs, {steals} steals) ");
+    for out in &outputs {
+        ensure!(
+            out == b"Hello from WASM on Jako!\n",
+            "output was {:?}",
+            String::from_utf8_lossy(out)
+        );
+    }
+    ensure!(
+        arch::mm::referenced_frames() == refs_before,
+        "referenced frames {refs_before} -> {}",
+        arch::mm::referenced_frames()
+    );
+    let kept = arch::mm::heap::stats().slab_frames as u64 - slabs_before
+        + arch::mm::paging::kernel_table_frames()
+        - tables_before;
+    let free_after = arch::mm::free_frame_count();
+    ensure!(
+        free_after + kept == free_before,
+        "free frames {free_before} -> {free_after}, {kept} kept by the heap and kernel page tables (leak)"
+    );
+    arch::mm::check_frames().map_err(|e| alloc::format!("allocator invariant: {e}"))?;
+    Ok(())
+}
+
+/// A speculative spinner pinned to CPU 0's SMT sibling runs while CPU 0 is
+/// idle. Every time this thread (domain 0, pinned to CPU 0) wakes, the
+/// speculation must be evicted, and no dispatch may leave speculative work
+/// next to another domain.
+fn core_scheduling_keeps_domains_apart() -> TestResult {
+    let Some(sibling) = arch::smp::sibling(0) else {
+        print!("(no SMT siblings, skipped) ");
+        return Ok(());
+    };
+    let violations_before = proc::core_violations();
+    let evictions_before = proc::smp_stats().evictions;
+    let spec = with_scheduler(|| -> Result<_, String> {
+        let spec = proc::spawn_pinned(user::SPIN, 0, Class::Speculative, sibling)
+            .map_err(|e| alloc::format!("spawn failed: {e:?}"))?;
+        for _ in 0..100 {
+            proc::sleep_ticks(3);
+        }
+        Ok(stop_and_collect(spec))
+    })?;
+    let spec = spec.ok_or("speculative task vanished")?;
+    let violations = proc::core_violations() - violations_before;
+    let evictions = proc::smp_stats().evictions - evictions_before;
+    print!(
+        "(speculative on CPU {sibling}: {} reports, {} slices, {evictions} evictions) ",
+        spec.progress, spec.dispatches
+    );
+    ensure!(violations == 0, "{violations} core-scheduling violations");
+    ensure!(spec.progress > 0, "speculation never ran");
+    ensure!(
+        evictions >= 50,
+        "speculation was evicted only {evictions} times in 100 wake-ups"
     );
     Ok(())
 }

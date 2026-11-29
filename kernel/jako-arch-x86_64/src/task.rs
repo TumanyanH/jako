@@ -10,7 +10,16 @@
 //! - A new kernel thread starts at `jako_kthread_entry`, which enables
 //!   interrupts and calls its function.
 //!
-//! Single CPU: every operation runs with interrupts disabled.
+//! # SMP
+//! The current thread is per-CPU. Every thread has an `ON_CPU` flag:
+//! - a CPU claims it, with an atomic swap, before switching to the thread;
+//! - the CPU that switches away clears it, in the switch assembly, right
+//!   after saving the thread's stack pointer.
+//!
+//! So a thread that was requeued by one CPU and picked by another is never
+//! resumed before its registers are saved. Dead threads are reaped only
+//! once they are off every CPU. Every operation runs with interrupts
+//! disabled on the calling CPU.
 
 use crate::cpu::without_interrupts;
 use crate::gdt::{USER_CS, USER_DS};
@@ -21,7 +30,7 @@ use crate::sync::IrqSpinLock;
 use crate::trap::TrapFrame;
 use alloc::vec::Vec;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Maximum number of threads alive at once.
 pub const MAX_THREADS: usize = 64;
@@ -60,14 +69,16 @@ struct Thread {
 static THREADS: IrqSpinLock<[Option<Thread>; MAX_THREADS]> =
     IrqSpinLock::new([const { None }; MAX_THREADS]);
 static SAVED_RSP: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
-static CURRENT: AtomicU32 = AtomicU32::new(0);
+/// Whether the thread is running on (or still switching away from) a CPU.
+static ON_CPU: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
 
 global_asm!(
     r#"
     .section .text.jako_task, "ax"
     .global jako_switch_context
     .global jako_kthread_entry
-    // rdi: where to save the old stack pointer; rsi: the new stack pointer.
+    // rdi: where to save the old stack pointer; rsi: the new stack pointer;
+    // rdx: the old thread's ON_CPU flag, cleared once its state is saved.
     jako_switch_context:
         push rbp
         push rbx
@@ -77,6 +88,7 @@ global_asm!(
         push r15
         mov [rdi], rsp
         mov rsp, rsi
+        mov byte ptr [rdx], 0
         pop r15
         pop r14
         pop r13
@@ -94,7 +106,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    fn jako_switch_context(save: *mut u64, next: u64);
+    fn jako_switch_context(save: *mut u64, next: u64, prev_on_cpu: *mut bool);
     static jako_kthread_entry: u8;
     static jako_trap_return: u8;
 }
@@ -108,11 +120,36 @@ pub(crate) fn init() {
         kstack_top: 0,
         dead: false,
     });
+    ON_CPU[0].store(true, Ordering::Release);
+    crate::percpu::this().current.store(0, Ordering::Relaxed);
 }
 
-/// The running thread.
+/// Register the calling AP's boot context (Limine's stack) as a thread and
+/// make it the CPU's current thread. Returns its id.
+pub(crate) fn adopt_boot_thread() -> ThreadId {
+    let thread = Thread {
+        _space: None,
+        _kstack: None,
+        cr3: kernel_root(),
+        kstack_top: 0,
+        dead: false,
+    };
+    let mut threads = THREADS.lock();
+    let Some(index) = threads.iter().position(Option::is_none) else {
+        drop(threads);
+        crate::cpu::halt_forever();
+    };
+    threads[index] = Some(thread);
+    ON_CPU[index].store(true, Ordering::Release);
+    crate::percpu::this()
+        .current
+        .store(index as u32, Ordering::Relaxed);
+    ThreadId(index as u32)
+}
+
+/// The thread running on the calling CPU.
 pub fn current() -> ThreadId {
-    ThreadId(CURRENT.load(Ordering::Relaxed))
+    ThreadId(crate::percpu::this().current.load(Ordering::Relaxed))
 }
 
 /// Write `words` to the top of `stack` and return the resulting stack pointer.
@@ -134,6 +171,7 @@ fn install(thread: Thread, rsp: u64) -> Result<ThreadId, TaskError> {
         .position(Option::is_none)
         .ok_or(TaskError::NoSlot)?;
     SAVED_RSP[index].store(rsp, Ordering::Relaxed);
+    ON_CPU[index].store(false, Ordering::Release);
     threads[index] = Some(thread);
     Ok(ThreadId(index as u32))
 }
@@ -257,26 +295,43 @@ pub fn switch_to(next: ThreadId) -> Result<(), TaskError> {
             .get(cur.0 as usize)
             .ok_or(TaskError::NoSuchThread)?
             .as_ptr();
+        let prev_on_cpu = ON_CPU
+            .get(cur.0 as usize)
+            .ok_or(TaskError::NoSuchThread)?
+            .as_ptr();
+        let claim = ON_CPU.get(next.0 as usize).ok_or(TaskError::NoSuchThread)?;
+        // Wait until the CPU that last ran `next` has saved its state.
+        while claim
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            crate::smp::relax();
+        }
         let new_rsp = SAVED_RSP
             .get(next.0 as usize)
             .ok_or(TaskError::NoSuchThread)?
             .load(Ordering::Relaxed);
-        CURRENT.store(next.0, Ordering::Relaxed);
+        crate::percpu::this()
+            .current
+            .store(next.0, Ordering::Relaxed);
         if top != 0 {
             crate::gdt::set_kernel_stack(top);
             crate::syscall::set_kernel_stack(top);
         }
         if crate::cpu::read_cr3() & ADDR_MASK != cr3 {
+            crate::smp::publish_root(cr3);
             // SAFETY: `cr3` is the root of a live thread's space (kept alive
             // by its `Thread` entry) or the kernel root; all of them share the
             // kernel half, so this code and stack stay mapped.
             unsafe { crate::cpu::write_cr3(cr3) };
         }
-        // SAFETY: `save` points at the current thread's slot, and `new_rsp`
-        // was saved by a previous switch away from `next` (or prepared by
-        // `spawn_*`). `next` is alive, so its kernel stack is still mapped.
-        // Interrupts are disabled, so nothing else runs during the switch.
-        unsafe { jako_switch_context(save, new_rsp) };
+        // SAFETY: `save` and `prev_on_cpu` point at the current thread's
+        // slots. `new_rsp` was saved by a previous switch away from `next`
+        // (or prepared by `spawn_*`), and the claim above guarantees that
+        // switch has completed. `next` is alive, so its kernel stack is still
+        // mapped. Interrupts are disabled, so nothing else runs on this CPU
+        // during the switch.
+        unsafe { jako_switch_context(save, new_rsp, prev_on_cpu) };
         Ok(())
     })
 }
@@ -295,7 +350,9 @@ pub fn exit_current(next: ThreadId) -> ! {
     panic!("exit_current: switch to {next:?} failed");
 }
 
-/// Mark a thread that is not running as dead. It never runs again.
+/// Mark a thread other than the caller as dead. It is never switched to
+/// again. If it is running on another CPU, it keeps running until that CPU
+/// switches away from it (the kernel then reschedules that CPU).
 pub fn kill(id: ThreadId) -> Result<(), TaskError> {
     if id == current() {
         return Err(TaskError::IsCurrent);
@@ -318,12 +375,24 @@ pub fn reap() -> usize {
         threads
             .iter_mut()
             .enumerate()
-            .filter(|(i, t)| *i != cur && t.as_ref().is_some_and(|t| t.dead))
+            .filter(|(i, t)| {
+                *i != cur
+                    && t.as_ref().is_some_and(|t| t.dead)
+                    && !ON_CPU.get(*i).is_some_and(|f| f.load(Ordering::Acquire))
+            })
             .filter_map(|(_, t)| t.take())
             .collect()
     };
     // Dropping outside the lock: freeing stacks and tables takes other locks.
     dead.len()
+}
+
+/// Whether thread `id` still has a slot (it has not been reaped).
+pub fn exists(id: ThreadId) -> bool {
+    THREADS
+        .lock()
+        .get(id.0 as usize)
+        .is_some_and(Option::is_some)
 }
 
 /// Number of live (not dead) threads.

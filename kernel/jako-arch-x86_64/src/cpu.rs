@@ -88,6 +88,8 @@ pub(crate) enum Msr {
     Star = 0xC000_0081,
     Lstar = 0xC000_0082,
     Fmask = 0xC000_0084,
+    GsBase = 0xC000_0101,
+    KernelGsBase = 0xC000_0102,
 }
 
 pub(crate) fn read_msr(msr: Msr) -> u64 {
@@ -137,4 +139,25 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
         enable_interrupts();
     }
     result
+}
+
+/// `cpuid` with `leaf` and `subleaf`: (eax, ebx, ecx, edx).
+pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+    (r.eax, r.ebx, r.ecx, r.edx)
+}
+
+/// Number of low APIC-id bits that select the SMT thread within a core
+/// (CPUID leaf 0xB), or 0 if the CPU does not report SMT.
+pub(crate) fn smt_shift() -> u32 {
+    let (max_leaf, ..) = cpuid(0, 0);
+    if max_leaf < 0xB {
+        return 0;
+    }
+    let (eax, ebx, ecx, _) = cpuid(0xB, 0);
+    // Level type 1 is SMT; EBX = 0 means the leaf is not implemented.
+    if ebx & 0xFFFF == 0 || (ecx >> 8) & 0xFF != 1 {
+        return 0;
+    }
+    eax & 0x1F
 }

@@ -13,6 +13,9 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 pub(crate) const REG_EOI: u64 = 0x0B0;
 const REG_SPURIOUS: u64 = 0x0F0;
 const REG_TPR: u64 = 0x080;
+const REG_ICR_LOW: u64 = 0x300;
+const REG_ICR_HIGH: u64 = 0x310;
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
 pub(crate) const REG_LVT_TIMER: u64 = 0x320;
 pub(crate) const REG_TIMER_INITIAL: u64 = 0x380;
 pub(crate) const REG_TIMER_CURRENT: u64 = 0x390;
@@ -20,19 +23,47 @@ pub(crate) const REG_TIMER_DIVIDE: u64 = 0x3E0;
 
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// Map the LAPIC and enable it with all interrupts accepted.
+/// Map the LAPIC and enable the bootstrap CPU's with all interrupts accepted.
 pub(crate) fn init() -> Result<(), MapError> {
+    let base = enable_global();
+    map_4k(LAPIC_VIRT, base & 0x000F_FFFF_FFFF_F000, Flags::KERNEL_MMIO)?;
+    READY.store(true, Ordering::Release);
+    enable_local();
+    Ok(())
+}
+
+/// Enable the calling AP's LAPIC. Every LAPIC sits at the same physical
+/// address, so the mapping made by [`init`] serves all CPUs.
+pub(crate) fn init_cpu() {
+    enable_global();
+    enable_local();
+}
+
+fn enable_global() -> u64 {
     let base = read_msr(Msr::ApicBase);
     if base & APIC_BASE_ENABLE == 0 {
         // SAFETY: setting the global enable bit keeps the APIC at its current
-        // physical base; nothing is mapped at it yet.
+        // physical base, which is where `LAPIC_VIRT` maps it.
         unsafe { crate::cpu::write_msr(Msr::ApicBase, base | APIC_BASE_ENABLE) };
     }
-    map_4k(LAPIC_VIRT, base & 0x000F_FFFF_FFFF_F000, Flags::KERNEL_MMIO)?;
-    READY.store(true, Ordering::Release);
+    base
+}
+
+fn enable_local() {
     write(REG_TPR, 0); // accept all priorities
     write(REG_SPURIOUS, 0x100 | u32::from(SPURIOUS_VECTOR)); // software enable
-    Ok(())
+}
+
+/// Send fixed-delivery interrupt `vector` to the CPU with APIC id `lapic_id`.
+pub(crate) fn send_ipi(lapic_id: u32, vector: u8) {
+    crate::cpu::without_interrupts(|| {
+        while read(REG_ICR_LOW) & ICR_DELIVERY_PENDING != 0 {
+            core::hint::spin_loop();
+        }
+        write(REG_ICR_HIGH, lapic_id << 24);
+        // Fixed delivery, physical destination, edge, assert.
+        write(REG_ICR_LOW, u32::from(vector) | (1 << 14));
+    });
 }
 
 fn reg(offset: u64) -> *mut u32 {

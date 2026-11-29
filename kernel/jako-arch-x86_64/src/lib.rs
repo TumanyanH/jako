@@ -12,10 +12,12 @@ pub mod boot;
 pub mod cpu;
 mod gdt;
 pub mod mm;
+mod percpu;
 mod pic;
 mod port;
 pub mod qemu;
 pub mod serial;
+pub mod smp;
 pub mod sync;
 mod syscall;
 pub mod task;
@@ -23,6 +25,7 @@ pub mod timer;
 pub mod trap;
 
 pub use boot::{BootInfo, BootModule, Firmware};
+pub use percpu::MAX_CPUS;
 
 /// Defines the kernel entry point.
 ///

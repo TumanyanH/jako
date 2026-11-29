@@ -8,7 +8,7 @@ use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::request::{
     BootloaderInfoRequest, FirmwareTypeRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
-    RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+    MpRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -46,6 +46,12 @@ static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MODULES: ModuleRequest = ModuleRequest::new();
+
+/// Other CPUs: Limine parks them until `smp::start_aps` writes their
+/// `goto_address`.
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP: MpRequest = MpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -88,7 +94,8 @@ fn fatal(message: core::fmt::Arguments<'_>) -> ! {
 /// Order matters:
 /// 1. console;
 /// 2. protocol check;
-/// 3. CPU tables (GDT/TSS, IDT), so faults are reported from here on;
+/// 3. per-CPU data and CPU tables (GS base, GDT/TSS, IDT), so faults are
+///    reported from here on;
 /// 4. legacy PIC off;
 /// 5. memory (frames, refcounts, heap, NX, shared kernel half);
 /// 6. `syscall` and the boot thread;
@@ -107,7 +114,7 @@ pub fn init() -> BootInfo {
         ));
     }
 
-    crate::gdt::init();
+    crate::percpu::init(0, mp_bsp_lapic_id().unwrap_or(0));
     crate::trap::init();
     crate::pic::disable();
 
@@ -135,6 +142,7 @@ pub fn init() -> BootInfo {
         fatal(format_args!("mapping the local APIC failed: {e:?}"));
     }
     crate::timer::init();
+    crate::smp::bsp_online();
 
     let firmware = match FIRMWARE_TYPE.get_response().map(|r| r.firmware_type()) {
         Some(FirmwareType::X86_BIOS) => Firmware::Bios,
@@ -178,4 +186,14 @@ pub fn module(suffix: &str) -> Option<BootModule> {
         let data = unsafe { core::slice::from_raw_parts(file.addr().cast_const(), len) };
         Some(BootModule { path, data })
     })
+}
+
+/// The CPUs Limine found (including the bootstrap CPU), if it answered.
+pub(crate) fn mp_cpus() -> Option<&'static [&'static limine::mp::Cpu]> {
+    MP.get_response().map(|r| r.cpus())
+}
+
+/// The bootstrap CPU's APIC id, if Limine answered the MP request.
+pub(crate) fn mp_bsp_lapic_id() -> Option<u32> {
+    MP.get_response().map(|r| r.bsp_lapic_id())
 }

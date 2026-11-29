@@ -15,7 +15,9 @@ const DIVIDE_BY_16: u32 = 0b0011;
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
-static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Timer interrupts handled, per CPU.
+static TICKS: [AtomicU64; crate::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::percpu::MAX_CPUS];
 
 fn port(p: u16) -> Port8 {
     // SAFETY: 0x42/0x43 are the PIT channel-2 data and mode ports, and 0x61 is
@@ -86,8 +88,8 @@ pub fn busy_wait_ns(ns: u64) {
     }
 }
 
-/// Start the periodic timer at `hz` interrupts per second. Interrupts must
-/// be enabled separately ([`crate::cpu::enable_interrupts`]).
+/// Start the calling CPU's periodic timer at `hz` interrupts per second.
+/// Interrupts must be enabled separately ([`crate::cpu::enable_interrupts`]).
 pub fn start_periodic(hz: u32) {
     let initial = (lapic_timer_hz() / u64::from(hz.max(1))).clamp(1, u64::from(u32::MAX));
     apic::write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
@@ -95,17 +97,21 @@ pub fn start_periodic(hz: u32) {
     apic::write(REG_TIMER_INITIAL, initial as u32);
 }
 
-/// Stop the periodic timer.
+/// Stop the calling CPU's periodic timer.
 pub fn stop() {
     apic::write(REG_LVT_TIMER, LVT_MASKED | u32::from(TIMER_VECTOR));
     apic::write(REG_TIMER_INITIAL, 0);
 }
 
-/// Timer interrupts handled so far.
+/// Timer interrupts the calling CPU has handled so far.
 pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+    TICKS
+        .get(crate::percpu::cpu_index())
+        .map_or(0, |t| t.load(Ordering::Relaxed))
 }
 
 pub(crate) fn on_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    if let Some(t) = TICKS.get(crate::percpu::cpu_index()) {
+        t.fetch_add(1, Ordering::Relaxed);
+    }
 }

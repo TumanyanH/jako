@@ -61,7 +61,7 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
 - **Not done yet:**
   - syscalls don't check handles yet (M3);
   - TSC-deadline timer mode, moved to M6, where preemption latency is measured;
-  - single CPU only (SMP comes in M5b, ADR-0023).
+  - single CPU only (SMP came in M5b, ADR-0023).
 - **Done when:** in-kernel tests pass. They cover:
   - (a) two ring-3 processes are preempted round-robin, and both make progress;
   - (b) COW: the parent writes after `snapshot()`, the snapshot still reads the old bytes, and once both are dropped every frame refcount is back at baseline;
@@ -158,27 +158,38 @@ Every milestone has a **"done when"** test. A milestone counts as complete only 
   - The kernel does not yet consume manifests to admit speculation (M6).
   - Manifests are not persisted per installed module.
 
-## M5b — SMP and buddy frame allocator (ADR-0023)
+## M5b — SMP and buddy frame allocator (ADR-0023, ADR-0029) ✅ (2026-11-29)
 - **SMP:**
   - AP bring-up through Limine's MP request;
-  - per-CPU data (GS, `swapgs`, per-CPU syscall scratch slots);
-  - per-address-space page-table locks;
-  - TLB shootdowns by IPI;
-  - per-CPU run queues in `jako-core` with work stealing;
+  - per-CPU data: GS with `swapgs`, and per-CPU GDT, TSS, IST stack and syscall scratch slots;
+  - TLB shootdowns by IPI (cross-CPU calls);
+  - per-CPU run queues in `jako-core` with work stealing, cross-CPU rotation and pinning;
   - a domain-aware core-scheduling hook for M6.
-- **`jako-mm`:** a buddy allocator with per-frame metadata (refcount, owner pool) replaces `BitmapFrameAllocator` and folds in `FrameRefcounts`. Per-CPU frame caches sit on top.
+- **`jako-mm`:** a buddy allocator with per-frame metadata (refcount, owner) replaces `BitmapFrameAllocator` and folds in `FrameRefcounts`.
+- **Deferred** (ADR-0029; not needed for the criteria):
+  - per-address-space page-table locks: one global lock is still used;
+  - per-CPU frame caches.
 - **Done when:**
   - ✅ (a) host tests: the buddy allocator agrees with a model over randomized allocate/free/split/merge sequences, including refcounts, and it never leaks or double-frees.
     - `jako-mm::buddy`: 16-byte `FrameMeta` per frame (state, refcount, owner, free-list links), orders 0–18.
     - `check()` verifies every invariant after each of the 20k random steps. Two planted bugs (no merging, no double-free check) make the tests fail.
     - It is in the kernel: the bitmap allocator and the separate refcount table are gone, and the speculative pool tags and checks its frames' owner. About 2 MiB of metadata on a 512 MB VM.
-  - (b) `jako-core` randomized tests: no thread is lost or run on two CPUs at once, and the scheduler-class priority invariants still hold across CPUs.
-    - Host side done: `jako-core::smp::SmpScheduler` has per-CPU queues, work stealing, cross-CPU strict priority, and the core-scheduling eviction protocol.
-    - 100k random steps on 4 CPUs (2 SMT pairs, 3 domains) check placement, priority and core scheduling after every step. Planted bugs (no core scheduling, no stealing) make the tests fail.
-    - Not yet wired into the kernel, which still uses the single-CPU `Scheduler` until APs come up.
-  - (c) in-kernel, with `-smp 4`: all APs come up, and a stress test of COW faults, `munmap` and thread migration across CPUs finds no stale TLB entry (a write through an unmapped page always faults);
-  - (d) all M2–M5 boot tests pass with `-smp 1` and `-smp 4`, and frame accounting returns to baseline;
-  - (e) the core-scheduling hook never runs two trust domains on sibling CPUs at once in a randomized test.
+  - ✅ (b) `jako-core` randomized tests: no thread is lost or run on two CPUs at once, and the scheduler-class priority invariants still hold across CPUs.
+    - `jako-core::smp::SmpScheduler`: 100k random steps on 4 CPUs (2 SMT pairs, 3 domains, random pinning) check placement, pinning, priority and core scheduling after every step.
+    - A fairness test checks that 3 tasks on 2 CPUs each get 25–42% of the CPU time.
+    - Planted bugs make the tests fail: no core scheduling, no stealing, and no cross-CPU rotation (which gives 150/300/150 ticks).
+    - In the kernel, a per-thread `ON_CPU` flag keeps a thread from being resumed on one CPU before another CPU has saved it.
+  - ✅ (c) in-kernel, with `-smp 4`: all APs come up, and a stress test of COW faults, `munmap` and thread migration across CPUs finds no stale TLB entry (a write through an unmapped page always faults).
+    - **Kernel unmap** (there is no `munmap` syscall yet): three other CPUs read a kernel page, it is unmapped, and every CPU then faults on it.
+    - **COW of a running space:** a program counts on another CPU while CPU 0 snapshots its space. The snapshot stays frozen while the program goes on to about 15M.
+    - **Migration:** 8 concurrent `hello.wasm` runs (about 21 steals) produce exact output and return every frame.
+    - With the cross-CPU flushes disabled, both shootdown tests fail.
+  - ✅ (d) all M2–M5 boot tests pass with `-smp 1` and `-smp 4`, and frame accounting returns to baseline.
+    - `cargo xtask test-boot` boots four configurations: BIOS and UEFI, each with `-smp 1` and with `-smp 4,cores=2,threads=2`.
+    - Three tests were made CPU-count aware: the timer counts per CPU, round-robin uses `cpus + 1` spinners, and the speculation test uses one Normal task per CPU.
+  - ✅ (e) the core-scheduling hook never runs two trust domains on sibling CPUs at once in a randomized test.
+    - Host: the randomized test above.
+    - In the kernel: speculation pinned to CPU 1 is evicted on every one of 100 wake-ups of a domain-0 thread on CPU 0, with 0 violations at dispatch.
 
 ## M6 — Speculation engine with validation and rollback
 - `jako-speculation`: admission (confidence, budgets, domain), branch lifecycle, read-sets, validation, commit, abort. Levels A (prefetch into a per-domain tier) and B (result memoization).
