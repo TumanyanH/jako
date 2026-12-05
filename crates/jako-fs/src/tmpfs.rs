@@ -26,7 +26,9 @@
 //! is reserved with `try_reserve` (`NoMem`), so a full filesystem is an
 //! error, never a panic.
 
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use jako_abi::{Errno, FileKind, Stat};
 
@@ -99,7 +101,13 @@ impl Default for Limits {
     }
 }
 
-#[derive(Debug)]
+/// One 4 KiB page of file data. Pages are shared between snapshots and
+/// copied on the first write after a snapshot ([`Arc::make_mut`]). The
+/// bytes are boxed apart from the reference counts, so a page is exactly
+/// one 4 KiB allocation (one frame in the kernel heap).
+type Page = Box<[u8; PAGE]>;
+
+#[derive(Debug, Clone)]
 enum Body {
     Dir {
         /// Sorted by name.
@@ -107,14 +115,21 @@ enum Body {
         entries: u64,
     },
     File {
-        data: Vec<u8>,
+        /// `len.div_ceil(PAGE)` pages. Bytes past `len` in the last page
+        /// are always zero.
+        data: Vec<Arc<Page>>,
+        /// Length in bytes.
+        len: usize,
         size: u64,
         /// One version per page of `data`.
         pages: Vec<u64>,
     },
+    /// A symbolic link (M10). Its target is fixed at creation; the walk
+    /// through it is the namespace layer's (`crate::ns`), not this one's.
+    Symlink { target: String },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Node {
     name: String,
     parent: Ino,
@@ -122,11 +137,49 @@ struct Node {
     body: Body,
 }
 
-/// The filesystem.
+/// One node of an [`TmpFs::export`] walk.
 #[derive(Debug)]
+pub struct Exported<'a> {
+    /// Its inode.
+    pub ino: Ino,
+    /// Its parent (`None` for the walk's top).
+    pub parent: Option<Ino>,
+    /// Its name.
+    pub name: &'a str,
+    /// What it is and holds.
+    pub body: ExportedBody<'a>,
+}
+
+/// What an exported node holds.
+#[derive(Debug)]
+pub enum ExportedBody<'a> {
+    /// A directory (its children follow it in the walk).
+    Dir,
+    /// A file: its length, and each page as `(identity, bytes)`.
+    File {
+        /// Length in bytes.
+        len: u64,
+        /// Pages in order.
+        pages: Vec<(usize, &'a [u8; PAGE])>,
+    },
+    /// A symbolic link's target.
+    Symlink(&'a str),
+}
+
+/// The filesystem.
+///
+/// # Snapshots (M8b, ADR-0033)
+/// `clone()` is a copy-on-write snapshot: it copies the inode table, a
+/// vector of reference-counted nodes, and shares every node and every data
+/// page. The first change to a node after a snapshot copies that node (its
+/// name, child list and page list, not the pages), and the first write to a
+/// page copies that page. A snapshot therefore costs about the memory
+/// written after it. [`TmpFs::restore`] goes back to a snapshot without
+/// ever moving the version clock backwards.
+#[derive(Debug, Clone)]
 pub struct TmpFs {
     /// Slot `i` holds the inode `Ino(gen << 32 | i)` with `gens[i] == gen`.
-    slots: Vec<Option<Node>>,
+    slots: Vec<Option<Arc<Node>>>,
     gens: Vec<u32>,
     clock: u64,
     bytes: usize,
@@ -151,6 +204,19 @@ fn check_name(name: &str) -> Result<(), Errno> {
     Ok(())
 }
 
+fn zero_page() -> Arc<Page> {
+    Arc::new(Box::new([0u8; PAGE]))
+}
+
+/// FNV-1a, for [`TmpFs::content_digest`].
+fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
 impl TmpFs {
     /// An empty filesystem: just the root directory, `Ino::ROOT`.
     pub fn new(limits: Limits) -> Self {
@@ -162,7 +228,7 @@ impl TmpFs {
             limits,
         };
         let v = fs.tick();
-        fs.slots.push(Some(Node {
+        fs.slots.push(Some(Arc::new(Node {
             name: String::new(),
             parent: Ino::ROOT,
             meta: v,
@@ -170,7 +236,7 @@ impl TmpFs {
                 children: Vec::new(),
                 entries: v,
             },
-        }));
+        })));
         fs.gens.push(0);
         fs
     }
@@ -187,16 +253,211 @@ impl TmpFs {
         }
         self.slots
             .get(s)
-            .and_then(Option::as_ref)
+            .and_then(Option::as_deref)
             .ok_or(Errno::BadHandle)
     }
 
+    /// The node, made private to this filesystem first (copy on write).
     fn node_mut(&mut self, ino: Ino) -> Result<&mut Node, Errno> {
         self.node(ino)?;
         self.slots
             .get_mut(slot(ino))
             .and_then(Option::as_mut)
+            .map(Arc::make_mut)
             .ok_or(Errno::BadHandle)
+    }
+
+    /// The version clock: every version issued so far is at most this.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Go back to `snapshot` (a `clone()` of this filesystem taken
+    /// earlier). Every file, directory and version becomes what it was in
+    /// the snapshot, except the version clock, which never goes backwards:
+    /// a version issued after the snapshot is never issued again, so an old
+    /// read-set entry can never match a different object state.
+    pub fn restore(&mut self, snapshot: &TmpFs) {
+        let clock = self.clock.max(snapshot.clock);
+        *self = snapshot.clone();
+        self.clock = clock;
+    }
+
+    /// Visit an id for every allocation this filesystem holds (nodes and
+    /// data pages) with its size in bytes. Two filesystems share an
+    /// allocation exactly when they report the same id, which is how undo
+    /// accounts the memory a snapshot keeps alive.
+    pub fn for_each_allocation(&self, mut f: impl FnMut(usize, usize)) {
+        for node in self.slots.iter().flatten() {
+            f(Arc::as_ptr(node) as usize, core::mem::size_of::<Node>());
+            if let Body::File { data, .. } = &node.body {
+                for page in data {
+                    f(page.as_ptr() as usize, PAGE);
+                }
+            }
+        }
+    }
+
+    /// Zero every data page no other snapshot shares, before this one is
+    /// dropped (undo wipes old contents instead of just freeing them).
+    /// Returns the pages wiped.
+    pub fn wipe_unshared(&mut self) -> usize {
+        let mut n = 0;
+        for node in self.slots.iter_mut().flatten() {
+            // A shared node shares its pages too, whatever their counts say.
+            let Some(node) = Arc::get_mut(node) else {
+                continue;
+            };
+            if let Body::File { data, .. } = &mut node.body {
+                for page in data.iter_mut() {
+                    if let Some(p) = Arc::get_mut(page) {
+                        p.fill(0);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    /// Walk the subtree under `top` in parent-first order (M11 persistence):
+    /// for every node, its id, its parent's id (`None` for `top`), its name,
+    /// and what it holds. Pages are reported with an identity that two
+    /// snapshots share exactly when they share the page, so a commit can
+    /// tell which pages changed since the last one.
+    pub fn export(&self, top: Ino, mut f: impl FnMut(Exported<'_>)) -> Result<(), Errno> {
+        let mut stack = alloc::vec![(top, None::<Ino>)];
+        while let Some((ino, parent)) = stack.pop() {
+            let node = self.node(ino)?;
+            let body = match &node.body {
+                Body::Dir { children, .. } => {
+                    for &c in children.iter().rev() {
+                        stack.push((c, Some(ino)));
+                    }
+                    ExportedBody::Dir
+                }
+                Body::File { data, len, .. } => ExportedBody::File {
+                    len: *len as u64,
+                    pages: data
+                        .iter()
+                        .map(|p| (Arc::as_ptr(p) as usize, &***p))
+                        .collect(),
+                },
+                Body::Symlink { target } => ExportedBody::Symlink(target),
+            };
+            f(Exported {
+                ino,
+                parent,
+                name: &node.name,
+                body,
+            });
+        }
+        Ok(())
+    }
+
+    /// Set a file's whole contents from pages (M11 mount): `len` bytes, the
+    /// pages in order (`None` is a hole, read as zeros). Returns the new
+    /// pages' identities ([`TmpFs::export`]), `None` for holes.
+    pub fn load_file(
+        &mut self,
+        ino: Ino,
+        len: u64,
+        pages: alloc::vec::Vec<Option<Box<[u8; PAGE]>>>,
+    ) -> Result<alloc::vec::Vec<Option<usize>>, Errno> {
+        let len_us = usize::try_from(len).map_err(|_| Errno::NoSpace)?;
+        if pages.len() != pages_for(len_us) || len > MAX_FILE {
+            return Err(Errno::Inval);
+        }
+        let old = match &self.node(ino)?.body {
+            Body::File { len, .. } => *len,
+            _ => return Err(Errno::IsDir),
+        };
+        let bytes = self.bytes - old + len_us;
+        if bytes > self.limits.max_bytes {
+            return Err(Errno::NoSpace);
+        }
+        let mut data = Vec::new();
+        data.try_reserve(pages.len()).map_err(|_| Errno::NoMem)?;
+        let mut ids = Vec::new();
+        for p in pages {
+            let page = match p {
+                Some(b) => {
+                    let a = Arc::new(b);
+                    ids.push(Some(Arc::as_ptr(&a) as usize));
+                    a
+                }
+                None => {
+                    ids.push(None);
+                    zero_page()
+                }
+            };
+            data.push(page);
+        }
+        let v = self.tick();
+        let node = self.node_mut(ino)?;
+        node.meta = v;
+        if let Body::File {
+            data: d,
+            len: l,
+            size,
+            pages: versions,
+        } = &mut node.body
+        {
+            *versions = alloc::vec![v; data.len()];
+            *d = data;
+            *l = len_us;
+            *size = v;
+        }
+        self.bytes = bytes;
+        Ok(ids)
+    }
+
+    /// The version clock (M11 keeps it across reboots, so versions only
+    /// ever grow).
+    pub fn set_clock_at_least(&mut self, clock: u64) {
+        self.clock = self.clock.max(clock);
+    }
+
+    /// A digest of everything a reader can observe: every path, kind and
+    /// file content, in name order. Versions are not included, so a
+    /// restored filesystem has the digest of its snapshot.
+    pub fn content_digest(&self) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325;
+        let mut stack = alloc::vec![(Ino::ROOT, String::from("/"))];
+        while let Some((ino, path)) = stack.pop() {
+            let Ok(node) = self.node(ino) else { continue };
+            h = fnv(h, path.as_bytes());
+            match &node.body {
+                Body::Dir { children, .. } => {
+                    h = fnv(h, b"/d");
+                    for &c in children.iter().rev() {
+                        if let Ok(n) = self.node(c) {
+                            let mut p = path.clone();
+                            p.push_str(&n.name);
+                            if matches!(n.body, Body::Dir { .. }) {
+                                p.push('/');
+                            }
+                            stack.push((c, p));
+                        }
+                    }
+                }
+                Body::Symlink { target } => {
+                    h = fnv(h, b"/l");
+                    h = fnv(h, target.as_bytes());
+                }
+                Body::File { data, len, .. } => {
+                    h = fnv(h, b"/f");
+                    h = fnv(h, &(*len as u64).to_le_bytes());
+                    let mut left = *len;
+                    for page in data {
+                        let n = left.min(PAGE);
+                        h = fnv(h, page.get(..n).unwrap_or(&[]));
+                        left -= n;
+                    }
+                }
+            }
+        }
+        h
     }
 
     /// Bytes stored in files.
@@ -248,7 +509,7 @@ impl TmpFs {
                 .iter()
                 .copied()
                 .find(|&c| self.node(c).is_ok_and(|n| n.name == name))),
-            Body::File { .. } => Err(Errno::NotDir),
+            Body::File { .. } | Body::Symlink { .. } => Err(Errno::NotDir),
         }
     }
 
@@ -258,7 +519,7 @@ impl TmpFs {
                 rec.read(Object::Entries(dir), *entries);
                 Ok(())
             }
-            Body::File { .. } => Err(Errno::NotDir),
+            Body::File { .. } | Body::Symlink { .. } => Err(Errno::NotDir),
         }
     }
 
@@ -295,6 +556,50 @@ impl TmpFs {
         Ok(cur)
     }
 
+    /// Look up one name in `dir`, recording the directory's entries (a
+    /// missing name is a result too). Symbolic links are returned, not
+    /// followed.
+    pub fn lookup_child(
+        &self,
+        dir: Ino,
+        name: &str,
+        rec: &mut impl Recorder,
+    ) -> Result<Ino, Errno> {
+        if name.len() > MAX_NAME {
+            return Err(Errno::NameTooLong);
+        }
+        self.record_entries(dir, rec)?;
+        self.child(dir, name)?.ok_or(Errno::NoEnt)
+    }
+
+    /// The target of a symbolic link (`Inval` for anything else).
+    pub fn readlink(&self, ino: Ino, rec: &mut impl Recorder) -> Result<&str, Errno> {
+        let node = self.node(ino)?;
+        rec.read(Object::Meta(ino), node.meta);
+        match &node.body {
+            Body::Symlink { target } => Ok(target),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    /// Create a symbolic link `name` in `dir` pointing at `target`.
+    pub fn symlink(&mut self, dir: Ino, name: &str, target: &str) -> Result<Ino, Errno> {
+        check_name(name)?;
+        if target.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        if target.len() > MAX_PATH {
+            return Err(Errno::NameTooLong);
+        }
+        if self.child(dir, name)?.is_some() {
+            return Err(Errno::Exist);
+        }
+        let mut t = String::new();
+        t.try_reserve(target.len()).map_err(|_| Errno::NoMem)?;
+        t.push_str(target);
+        self.insert(dir, name, Body::Symlink { target: t })
+    }
+
     /// Create `name` in `dir`.
     pub fn create(&mut self, dir: Ino, name: &str, kind: FileKind) -> Result<Ino, Errno> {
         check_name(name)?;
@@ -308,11 +613,16 @@ impl TmpFs {
             },
             FileKind::Regular => Body::File {
                 data: Vec::new(),
+                len: 0,
                 size: 0,
                 pages: Vec::new(),
             },
             _ => return Err(Errno::Inval),
         };
+        self.insert(dir, name, body)
+    }
+
+    fn insert(&mut self, dir: Ino, name: &str, body: Body) -> Result<Ino, Errno> {
         let free = self.slots.iter().position(Option::is_none);
         if free.is_none() && self.slots.len() >= self.limits.max_inodes {
             return Err(Errno::NoSpace);
@@ -345,9 +655,10 @@ impl TmpFs {
         match &mut node.body {
             Body::Dir { entries, .. } => *entries = v,
             Body::File { size, .. } => *size = v,
+            Body::Symlink { .. } => {}
         }
         if let Some(slot) = self.slots.get_mut(s) {
-            *slot = Some(node);
+            *slot = Some(Arc::new(node));
         }
         // Insert in name order, then bump the parent.
         let pos = match &self.node(dir)?.body {
@@ -355,7 +666,7 @@ impl TmpFs {
                 .iter()
                 .position(|&c| self.node(c).is_ok_and(|n| n.name.as_str() > name))
                 .unwrap_or(children.len()),
-            Body::File { .. } => 0,
+            Body::File { .. } | Body::Symlink { .. } => 0,
         };
         let v = self.tick();
         let parent = self.node_mut(dir)?;
@@ -373,8 +684,8 @@ impl TmpFs {
         let ino = self.child(dir, name)?.ok_or(Errno::NoEnt)?;
         let freed = match &self.node(ino)?.body {
             Body::Dir { children, .. } if !children.is_empty() => return Err(Errno::NotEmpty),
-            Body::Dir { .. } => 0,
-            Body::File { data, .. } => data.len(),
+            Body::Dir { .. } | Body::Symlink { .. } => 0,
+            Body::File { len, .. } => *len,
         };
         let s = slot(ino);
         if let Some(slot) = self.slots.get_mut(s) {
@@ -394,6 +705,84 @@ impl TmpFs {
         Ok(())
     }
 
+    /// Move `name` in `from` to `to_name` in `to`, atomically replacing
+    /// what is there (M9b, `rename(2)`): a file replaces a file, a
+    /// directory replaces an empty directory. A directory can't move into
+    /// itself or below itself (`Inval`).
+    pub fn rename(&mut self, from: Ino, name: &str, to: Ino, to_name: &str) -> Result<(), Errno> {
+        check_name(name)?;
+        check_name(to_name)?;
+        let ino = self.child(from, name)?.ok_or(Errno::NoEnt)?;
+        if !matches!(self.node(to)?.body, Body::Dir { .. }) {
+            return Err(Errno::NotDir);
+        }
+        let is_dir = matches!(self.node(ino)?.body, Body::Dir { .. });
+        if is_dir {
+            // `to` must not be `ino` or below it.
+            let mut cur = to;
+            loop {
+                if cur == ino {
+                    return Err(Errno::Inval);
+                }
+                if cur == Ino::ROOT {
+                    break;
+                }
+                cur = self.node(cur)?.parent;
+            }
+        }
+        if let Some(old) = self.child(to, to_name)? {
+            if old == ino {
+                return Ok(());
+            }
+            match (&self.node(old)?.body, is_dir) {
+                (Body::Dir { .. }, false) => return Err(Errno::IsDir),
+                (Body::Dir { children, .. }, true) if !children.is_empty() => {
+                    return Err(Errno::NotEmpty);
+                }
+                (Body::Dir { .. }, true) => {}
+                (_, true) => return Err(Errno::NotDir),
+                (_, false) => {}
+            }
+            self.unlink(to, to_name)?;
+        }
+        let mut owned = String::new();
+        owned.try_reserve(to_name.len()).map_err(|_| Errno::NoMem)?;
+        owned.push_str(to_name);
+        if let Body::Dir { children, .. } = &mut self.node_mut(to)?.body {
+            children.try_reserve(1).map_err(|_| Errno::NoMem)?;
+        }
+        // Out of the old directory.
+        let v = self.tick();
+        let parent = self.node_mut(from)?;
+        parent.meta = v;
+        if let Body::Dir { children, entries } = &mut parent.body {
+            children.retain(|&c| c != ino);
+            *entries = v;
+        }
+        // Renamed and re-parented.
+        let v = self.tick();
+        let node = self.node_mut(ino)?;
+        node.name = owned;
+        node.parent = to;
+        node.meta = v;
+        // Into the new one, in name order.
+        let pos = match &self.node(to)?.body {
+            Body::Dir { children, .. } => children
+                .iter()
+                .position(|&c| self.node(c).is_ok_and(|n| n.name.as_str() > to_name))
+                .unwrap_or(children.len()),
+            _ => 0,
+        };
+        let v = self.tick();
+        let parent = self.node_mut(to)?;
+        parent.meta = v;
+        if let Body::Dir { children, entries } = &mut parent.body {
+            children.insert(pos, ino);
+            *entries = v;
+        }
+        Ok(())
+    }
+
     /// Write `data` at `offset`, extending the file (with zeros) if needed.
     /// Returns the bytes written (all of them, or an error and no change).
     pub fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<usize, Errno> {
@@ -404,34 +793,50 @@ impl TmpFs {
         let end = usize::try_from(end).map_err(|_| Errno::NoSpace)?;
         let start = usize::try_from(offset).map_err(|_| Errno::NoSpace)?;
         let (bytes, max_bytes) = (self.bytes, self.limits.max_bytes);
+        if !matches!(self.node(ino)?.body, Body::File { .. }) {
+            return Err(Errno::IsDir);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
         let v = self.tick();
         let node = self.node_mut(ino)?;
         let Body::File {
             data: buf,
+            len,
             size,
             pages,
         } = &mut node.body
         else {
             return Err(Errno::IsDir);
         };
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let old_len = buf.len();
+        let old_len = *len;
         let new_len = old_len.max(end);
         let grow = new_len - old_len;
         if bytes + grow > max_bytes {
             return Err(Errno::NoSpace);
         }
-        buf.try_reserve(grow).map_err(|_| Errno::NoMem)?;
         let new_pages = pages_for(new_len);
-        pages
-            .try_reserve(new_pages.saturating_sub(pages.len()))
-            .map_err(|_| Errno::NoMem)?;
-        buf.resize(new_len, 0);
-        if let Some(dst) = buf.get_mut(start..end) {
-            dst.copy_from_slice(data);
+        let extra = new_pages.saturating_sub(buf.len());
+        buf.try_reserve(extra).map_err(|_| Errno::NoMem)?;
+        pages.try_reserve(extra).map_err(|_| Errno::NoMem)?;
+        // Zero pages for the gap and the new end; the tail of the old last
+        // page is already zero.
+        buf.resize_with(new_pages, zero_page);
+        let mut done = 0;
+        while done < data.len() {
+            let at = start + done;
+            let (p, off) = (at / PAGE, at % PAGE);
+            let n = (PAGE - off).min(data.len() - done);
+            if let (Some(page), Some(src)) = (buf.get_mut(p), data.get(done..done + n)) {
+                // Copies the page if a snapshot still shares it.
+                if let Some(dst) = Arc::make_mut(page).get_mut(off..off + n) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            done += n;
         }
+        *len = new_len;
         // Touched pages: the written range, and any zero-filled gap before it.
         let first = old_len.min(start) / PAGE;
         let last = pages_for(end).min(new_pages);
@@ -452,43 +857,57 @@ impl TmpFs {
         if len > MAX_FILE {
             return Err(Errno::NoSpace);
         }
-        let len = usize::try_from(len).map_err(|_| Errno::NoSpace)?;
+        let new = usize::try_from(len).map_err(|_| Errno::NoSpace)?;
         let (bytes, max_bytes) = (self.bytes, self.limits.max_bytes);
-        let v = self.tick();
-        let node = self.node_mut(ino)?;
-        let Body::File { data, size, pages } = &mut node.body else {
+        let Body::File { len: old_len, .. } = self.node(ino)?.body else {
             return Err(Errno::IsDir);
         };
-        let old_len = data.len();
-        if len == old_len {
+        if new == old_len {
             return Ok(());
         }
-        if len > old_len {
-            if bytes + (len - old_len) > max_bytes {
-                return Err(Errno::NoSpace);
-            }
-            data.try_reserve(len - old_len).map_err(|_| Errno::NoMem)?;
-            pages
-                .try_reserve(pages_for(len).saturating_sub(pages.len()))
-                .map_err(|_| Errno::NoMem)?;
+        if new > old_len && bytes + (new - old_len) > max_bytes {
+            return Err(Errno::NoSpace);
         }
-        data.resize(len, 0);
-        if len < old_len {
+        let v = self.tick();
+        let node = self.node_mut(ino)?;
+        let Body::File {
+            data,
+            len,
+            size,
+            pages,
+        } = &mut node.body
+        else {
+            return Err(Errno::IsDir);
+        };
+        let new_pages = pages_for(new);
+        let extra = new_pages.saturating_sub(data.len());
+        data.try_reserve(extra).map_err(|_| Errno::NoMem)?;
+        pages.try_reserve(extra).map_err(|_| Errno::NoMem)?;
+        data.resize_with(new_pages, zero_page);
+        if new < old_len {
             data.shrink_to_fit();
+            // Keep the invariant: bytes past the end of the last page are zero.
+            if new % PAGE != 0
+                && let Some(last) = data.last_mut()
+                && let Some(tail) = Arc::make_mut(last).get_mut(new % PAGE..)
+            {
+                tail.fill(0);
+            }
         }
+        *len = new;
         // The page holding the old or new end changes, and so does every
         // page past the shorter length.
-        let first = old_len.min(len) / PAGE;
-        pages.resize(pages_for(len), v);
+        let first = old_len.min(new) / PAGE;
+        pages.resize(new_pages, v);
         for p in pages.iter_mut().skip(first) {
             *p = v;
         }
         *size = v;
         node.meta = v;
-        if len > old_len {
-            self.bytes += len - old_len;
+        if new > old_len {
+            self.bytes += new - old_len;
         } else {
-            self.bytes -= old_len - len;
+            self.bytes -= old_len - new;
         }
         Ok(())
     }
@@ -503,14 +922,18 @@ impl TmpFs {
         rec: &mut impl Recorder,
     ) -> Result<usize, Errno> {
         let node = self.node(ino)?;
-        let Body::File { data, size, pages } = &node.body else {
+        let Body::File {
+            data,
+            len,
+            size,
+            pages,
+        } = &node.body
+        else {
             return Err(Errno::IsDir);
         };
         rec.read(Object::Size(ino), *size);
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(data.len());
-        let n = (data.len() - start).min(buf.len());
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(*len);
+        let n = (*len - start).min(buf.len());
         if n > 0 {
             for p in start / PAGE..pages_for(start + n) {
                 if let Some(&v) = pages.get(p) {
@@ -518,8 +941,18 @@ impl TmpFs {
                 }
             }
         }
-        if let (Some(dst), Some(src)) = (buf.get_mut(..n), data.get(start..start + n)) {
-            dst.copy_from_slice(src);
+        let mut done = 0;
+        while done < n {
+            let at = start + done;
+            let (p, off) = (at / PAGE, at % PAGE);
+            let k = (PAGE - off).min(n - done);
+            if let (Some(dst), Some(src)) = (
+                buf.get_mut(done..done + k),
+                data.get(p).and_then(|page| page.get(off..off + k)),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            done += k;
         }
         Ok(n)
     }
@@ -530,7 +963,8 @@ impl TmpFs {
         rec.read(Object::Meta(ino), node.meta);
         let (kind, size) = match &node.body {
             Body::Dir { .. } => (FileKind::Directory, 0),
-            Body::File { data, .. } => (FileKind::Regular, data.len() as u64),
+            Body::File { len, .. } => (FileKind::Regular, *len as u64),
+            Body::Symlink { target } => (FileKind::Symlink, target.len() as u64),
         };
         Ok(Stat {
             kind,
@@ -558,6 +992,7 @@ impl TmpFs {
         let kind = match n.body {
             Body::Dir { .. } => FileKind::Directory,
             Body::File { .. } => FileKind::Regular,
+            Body::Symlink { .. } => FileKind::Symlink,
         };
         Ok(Some((ino, n.name.as_str(), kind)))
     }

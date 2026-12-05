@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-desk"
+description = "The M8c desktop: the jwm compositor and its clients (jsh, jnote), native ring-3 programs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "jwm"
+path = "src/bin/jwm.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "jsh"
+path = "src/bin/jsh.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "jnote"
+path = "src/bin/jnote.rs"
+test = false
+bench = false
+
+[dependencies]
+jako-abi = { path = "../../crates/jako-abi" }
+jako-rt = { path = "../jako-rt" }
+jako-settings = { path = "../../crates/jako-settings" }
+jako-theme = { path = "../../crates/jako-theme" }
+jako-ui = { path = "../../crates/jako-ui" }
+
+[lints]
+workspace = true

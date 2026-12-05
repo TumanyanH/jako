@@ -12,6 +12,10 @@ const PERMISSIVE_LICENSE: &str = "MIT OR Apache-2.0";
 const PERMISSIVE_PATHS: &[&str] = &[
     "crates/jako-abi/",
     "crates/jako-intent-api/",
+    "crates/jako-theme/",
+    "crates/jako-ui/",
+    "crates/jako-settings/",
+    "assets/",
     "user/jako-rt/",
     "apps/",
     "docs/INTENT_API.md",

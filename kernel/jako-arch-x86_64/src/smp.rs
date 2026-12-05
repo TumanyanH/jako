@@ -142,6 +142,7 @@ unsafe extern "C" fn ap_entry(cpu: &limine::mp::Cpu) -> ! {
     crate::trap::load_idt();
     crate::mm::paging::init_cpu();
     crate::syscall::init();
+    crate::fpu::init_cpu();
     crate::apic::init_cpu();
     crate::task::adopt_boot_thread();
     if let Some(c) = percpu::of(index) {

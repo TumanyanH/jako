@@ -143,6 +143,9 @@ pub enum Source {
     Order1,
     /// Per-trigger counters (episode start).
     Trigger,
+    /// Cross-trigger rows: what the next episode starts with, given the
+    /// last operation before the trigger.
+    Cross,
     /// Overall frequency.
     #[default]
     Frequency,
@@ -301,6 +304,18 @@ impl Learner {
     /// were filled.
     pub fn predict(&self, app: AppId, out: &mut [Prediction]) -> usize {
         self.model(app).map_or(0, |m| m.predict(&self.cfg, out))
+    }
+
+    /// Predicts the first operation of the episode a coming `trigger` of
+    /// `app` will start (see [`AppModel::predict_trigger`]).
+    pub fn predict_trigger(&self, app: AppId, trigger: Trigger, out: &mut [Prediction]) -> usize {
+        self.model(app)
+            .map_or(0, |m| m.predict_trigger(&self.cfg, trigger, out))
+    }
+
+    /// The learned within-episode successors of `node` of `app`.
+    pub fn successors(&self, app: AppId, node: NodeId, out: &mut [Prediction]) -> usize {
+        self.model(app).map_or(0, |m| m.successors(node, out))
     }
 
     /// Predicts the top `k` (at most 8) operations, then observes `ev` and

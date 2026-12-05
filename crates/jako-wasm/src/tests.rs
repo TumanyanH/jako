@@ -21,6 +21,8 @@ struct Mock {
     open: Vec<Option<(Ino, u64)>>, // index = handle; 0 is the console, 1 the root, 2 (tmp) unused
     slept: Vec<u64>,
     unlinked: Vec<(Handle, String)>,
+    keys: Vec<u16>,
+    marks: Vec<(u64, u64)>,
 }
 
 impl Mock {
@@ -37,6 +39,8 @@ impl Mock {
             open: vec![None, Some((Ino::ROOT, 0)), None],
             slept: Vec::new(),
             unlinked: Vec::new(),
+            keys: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -49,6 +53,17 @@ impl Mock {
 }
 
 impl Platform for Mock {
+    fn input_read(&mut self) -> Result<u16, Errno> {
+        if self.keys.is_empty() {
+            Err(Errno::NoEnt)
+        } else {
+            Ok(self.keys.remove(0))
+        }
+    }
+    fn mark(&mut self, kind: u64, value: u64) -> Result<(), Errno> {
+        self.marks.push((kind, value));
+        Ok(())
+    }
     fn sleep_ns(&mut self, ns: u64) -> Result<(), Errno> {
         self.slept.push(ns);
         Ok(())
@@ -436,4 +451,37 @@ fn path_unlink_file_goes_to_the_platform() {
     let (r, mock) = run(&wasm, vec![], &Limits::default(), Mock::new());
     assert_eq!(r, Ok(Outcome::Exited(0)));
     assert_eq!(mock.unlinked, vec![(handles::TMP, "a.txt".to_string())]);
+}
+
+#[test]
+fn jako_input_and_marks() {
+    // Mark each key (code + 100) until the script ends (-1).
+    let wasm = wat::parse_str(
+        r#"(module
+             (import "jako" "input_read" (func $read (result i32)))
+             (import "jako" "mark" (func $mark (param i32 i64) (result i32)))
+             (memory (export "memory") 1)
+             (func (export "_start") (local $k i32)
+               (block $done
+                 (loop $l
+                   (local.set $k (call $read))
+                   (br_if $done (i32.lt_s (local.get $k) (i32.const 0)))
+                   (drop (call $mark (i32.const 0) (i64.extend_i32_s (i32.add (local.get $k) (i32.const 100)))))
+                   (br $l)))))"#,
+    )
+    .unwrap();
+    let mut mock = Mock::new();
+    mock.keys = vec![3, 1, 4];
+    let (r, mock) = run(&wasm, vec![], &Limits::default(), mock);
+    assert_eq!(r, Ok(Outcome::Exited(0)));
+    assert_eq!(mock.marks, vec![(0, 103), (0, 101), (0, 104)]);
+    // Other names in the jako module are still rejected.
+    let bad = wat::parse_str(
+        r#"(module (import "jako" "launch_missiles" (func)) (func (export "_start")))"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        run(&bad, vec![], &Limits::default(), Mock::new()).0,
+        Err(RunError::UnsupportedImport(_))
+    ));
 }

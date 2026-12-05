@@ -25,6 +25,7 @@ const PAGE_FAULT: u64 = 14;
 const PF_PRESENT: u64 = 1 << 0;
 const PF_WRITE: u64 = 1 << 1;
 const PF_USER: u64 = 1 << 2;
+const PF_FETCH: u64 = 1 << 4;
 const DOUBLE_FAULT: u64 = 8;
 const BREAKPOINT: u64 = 3;
 
@@ -272,6 +273,35 @@ impl SyscallFrame<'_> {
     pub fn set_return(&mut self, value: u64) {
         self.frame.rax = value;
     }
+
+    /// The calling thread's user registers as they are at this system
+    /// call: `rip` after the `syscall` instruction, with its FPU/SSE state
+    /// and FS base (the Linux `fork`, M9b).
+    pub fn user_regs(&self) -> crate::task::UserRegs {
+        crate::task::current_user_regs(self.frame)
+    }
+
+    /// Replace the calling thread's user registers (signal delivery and
+    /// `rt_sigreturn`, M9c): the general registers, `rip`, `rsp`, the user
+    /// flags, and the FPU/SSE state, which is loaded at once. The FS base
+    /// is kept.
+    pub fn set_user_regs(&mut self, regs: &crate::task::UserRegs) {
+        crate::task::set_current_user_regs(self.frame, regs);
+    }
+
+    /// Make the system call run again when the thread returns to user
+    /// mode: `rax` gets the call number back and `rip` points at the
+    /// `syscall` instruction (`SA_RESTART`, M9c).
+    pub fn restart(&mut self, number: u64) {
+        self.frame.rax = number;
+        self.frame.rip = self.frame.rip.wrapping_sub(2);
+    }
+
+    /// The system call number this frame entered with, if it is one (the
+    /// kernel restarts calls a signal interrupted, `SA_RESTART`).
+    pub fn is_syscall(&self) -> bool {
+        self.frame.vector == SYSCALL_VECTOR
+    }
 }
 
 /// An exception raised by user-mode code that the frame layer could not resolve.
@@ -294,10 +324,18 @@ pub struct Hooks {
     pub timer_tick: fn(),
     /// For every system call. May switch threads, or exit the current one.
     pub syscall: fn(&mut SyscallFrame<'_>),
+    /// For user page faults on a not-present page, before they count as
+    /// unresolvable: `(address, write, instruction fetch)`. Returns `true`
+    /// if it mapped the page (demand paging), and the access is retried.
+    pub demand_fault: fn(u64, bool, bool) -> bool,
     /// For unresolvable user faults. Must not return to the faulting code.
     pub user_fault: fn(&UserFault) -> !,
     /// After a reschedule IPI (and its EOI). May switch threads.
     pub resched: fn(),
+    /// Last thing before any return to user mode (after a system call, an
+    /// interrupt or a resolved fault): the kernel delivers signals here
+    /// (M9c) by rewriting the user registers.
+    pub user_return: fn(&mut SyscallFrame<'_>),
 }
 
 static HOOKS: Once<Hooks> = Once::new();
@@ -363,6 +401,15 @@ const EXCEPTION_NAMES: [&str; 32] = [
 ];
 
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    trap_dispatch_inner(frame);
+    if frame.cs & 3 == 3
+        && let Some(h) = hooks()
+    {
+        (h.user_return)(&mut SyscallFrame { frame });
+    }
+}
+
+fn trap_dispatch_inner(frame: &mut TrapFrame) {
     if frame.vector == SYSCALL_VECTOR {
         match hooks() {
             Some(h) => (h.syscall)(&mut SyscallFrame { frame }),
@@ -431,6 +478,10 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 (h.resched)();
             }
         }
+        v if crate::irq::is_device(v) => {
+            crate::irq::dispatch(v);
+            crate::apic::end_of_interrupt();
+        }
         v if v == u64::from(SPURIOUS_VECTOR) => {} // no EOI for spurious
         v if v == u64::from(PIC_BASE + 7) || v == u64::from(PIC_BASE + 15) => {} // masked PIC spurious
         _ => {
@@ -448,6 +499,16 @@ fn user_exception(frame: &mut TrapFrame) {
         let cow_candidate =
             frame.error_code & (PF_PRESENT | PF_WRITE | PF_USER) == PF_PRESENT | PF_WRITE | PF_USER;
         if cow_candidate && crate::mm::space::handle_cow_fault(addr) {
+            return;
+        }
+        if frame.error_code & (PF_PRESENT | PF_USER) == PF_USER
+            && let Some(h) = hooks()
+            && (h.demand_fault)(
+                addr,
+                frame.error_code & PF_WRITE != 0,
+                frame.error_code & PF_FETCH != 0,
+            )
+        {
             return;
         }
     }

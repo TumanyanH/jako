@@ -3,45 +3,6 @@
 
 Format: each entry has a status (**Decided** or **Open**), a context, the decision or recommendation, and the alternatives. Decided entries change only through a new ADR that supersedes them.
 
-### ADR-0030 — M6 (b): how the kernel runs level B (implements ADR-0024, ADR-0027, ADR-0028)
-- **Status:** Decided (2026-11-30, during M6).
-- **`/tmp`:**
-  - The tmpfs is mounted at `/tmp` and reached in two ways:
-    - through `ROOT`, read-only: a walk that reaches the name `tmp` in the initramfs root continues in the tmpfs;
-    - through a new initial handle, `handles::TMP` (`READ | WRITE`). WASI pre-opens it as fd 4, `/tmp`.
-  - `ROOT` stays read-only. Writing, creating or truncating needs `WRITE` on the directory handle (otherwise `Perm`), and on the initramfs it gives `ReadOnly`.
-  - `..` never leads out of the tmpfs: `/tmp/..` gives `NotCapable`. That is stricter than POSIX, and it never widens a capability.
-  - New calls: `UNLINK` (15) and `SLEEP` (16). The `EXCLUSIVE` open flag. WASI gains `path_unlink_file`, `path_remove_directory`, `path_create_directory` and a clock-only `poll_oneoff`.
-- **What level B covers in M6:** `stat` by path, success and error results alike.
-  - Only calls through the pre-opened root handles (`ROOT`, `TMP`) are traced and speculated. Their paths have a canonical absolute form for the learner.
-  - Each domain remembers the exact `(handle, path)` its app used for a template, so the predicted args match the real call byte for byte.
-  - Reads by handle (`READ`, `READDIR`) need predicted handle numbers and offsets. They wait for M7's `jdocs` workload, together with level A.
-- **The worker:**
-  - One kernel thread runs every branch, in the `Speculative` class and the branch's trust domain, so M5b core scheduling applies to it.
-  - It serves one domain at a time: admission passes the domain it is serving as `allowed_domain`.
-  - It blocks when idle (`proc::block_current` / `proc::wake`, with an early-wake token, so no wake-up is lost).
-  - It holds no handles and calls nothing that writes.
-- **Atomicity:**
-  - The tmpfs lock is the object lock for every tmpfs object (ARCHITECTURE §6). A branch's reads, a commit's validation and every write are each atomic under it.
-  - Lock order: tmpfs, then the speculation state. The process lock is never taken while the speculation state is held.
-  - The initramfs is immutable and records nothing in read-sets.
-- **Capability generation:** every `close` bumps the handle table's generation, so a branch parked before a `close` aborts as `CapRevoked`. That is conservative: it costs hits, never correctness.
-- **Eviction:** a domain's branches are aborted and freed when its process exits or is killed. When the engine is full, the oldest parked branch is dropped.
-- **Shadow check:** a test switch recomputes every committed result under the same lock and counts mismatches. The M6 (b) test requires zero.
-- **Memory (M6 c):**
-  - Each branch holds one frame from the speculative pool, next to its engine arena, and frees it when reaped.
-  - `spec::memory_pressure()` aborts and frees every branch synchronously. It is callable from interrupts.
-  - CPU 0's tick polls a free-frame watermark (default 1024 frames) and calls it. Below the watermark, nothing is admitted.
-  - A signal, not only a poll, so the bound is the drop's own work (microseconds), not the tick period.
-- **Budget and power (M6 d):** `spec_budget=N` sets the governor's base allowance per 10 ms period. Power and thermal inputs are simulated (`spec::set_power`) until there are ACPI drivers.
-- **Domain barriers:**
-  - The scheduler remembers each CPU's last class and domain. A switch to or from a `Speculative` task of a different domain issues IBPB, an L1D flush and `VERW`, each only if CPUID reports it.
-  - IBPB is detected on both Intel (leaf 7) and AMD (`0x80000008`).
-  - Coarse timers inside branches are not needed yet, because no branch runs app code (THREAT_MODEL.md).
-- **Alternatives:**
-  - a worker per domain: more threads, and no simpler, because the scheduler already handles domains;
-  - speculating inside the app's own syscall, before it returns: no latency is hidden, and it lengthens the real call.
-
 ---
 
 ## Decided
@@ -358,6 +319,506 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - SMT siblings come from CPUID leaf 0xB, from the APIC id bits below the SMT shift.
   - QEMU's default AMD model prints a warning for `threads=2` but still reports the topology. The boot tests pair CPUs 0+1 and 2+3.
 
+
+### ADR-0030 — M6 (b): how the kernel runs level B (implements ADR-0024, ADR-0027, ADR-0028)
+- **Status:** Decided (2026-11-30, during M6).
+- **`/tmp`:**
+  - The tmpfs is mounted at `/tmp` and reached in two ways:
+    - through `ROOT`, read-only: a walk that reaches the name `tmp` in the initramfs root continues in the tmpfs;
+    - through a new initial handle, `handles::TMP` (`READ | WRITE`). WASI pre-opens it as fd 4, `/tmp`.
+  - `ROOT` stays read-only. Writing, creating or truncating needs `WRITE` on the directory handle (otherwise `Perm`), and on the initramfs it gives `ReadOnly`.
+  - `..` never leads out of the tmpfs: `/tmp/..` gives `NotCapable`. That is stricter than POSIX, and it never widens a capability.
+  - New calls: `UNLINK` (15) and `SLEEP` (16). The `EXCLUSIVE` open flag. WASI gains `path_unlink_file`, `path_remove_directory`, `path_create_directory` and a clock-only `poll_oneoff`.
+- **What level B covers in M6:** `stat` by path, success and error results alike.
+  - Only calls through the pre-opened root handles (`ROOT`, `TMP`) are traced and speculated. Their paths have a canonical absolute form for the learner.
+  - Each domain remembers the exact `(handle, path)` its app used for a template, so the predicted args match the real call byte for byte.
+  - Reads by handle (`READ`, `READDIR`) need predicted handle numbers and offsets. They wait for M7's `jdocs` workload, together with level A.
+- **The worker:**
+  - One kernel thread runs every branch, in the `Speculative` class and the branch's trust domain, so M5b core scheduling applies to it.
+  - It serves one domain at a time: admission passes the domain it is serving as `allowed_domain`.
+  - It blocks when idle (`proc::block_current` / `proc::wake`, with an early-wake token, so no wake-up is lost).
+  - It holds no handles and calls nothing that writes.
+- **Atomicity:**
+  - The tmpfs lock is the object lock for every tmpfs object (ARCHITECTURE §6). A branch's reads, a commit's validation and every write are each atomic under it.
+  - Lock order: tmpfs, then the speculation state. The process lock is never taken while the speculation state is held.
+  - The initramfs is immutable and records nothing in read-sets.
+- **Capability generation:** every `close` bumps the handle table's generation, so a branch parked before a `close` aborts as `CapRevoked`. That is conservative: it costs hits, never correctness.
+- **Eviction:** a domain's branches are aborted and freed when its process exits or is killed. When the engine is full, the oldest parked branch is dropped.
+- **Shadow check:** a test switch recomputes every committed result under the same lock and counts mismatches. The M6 (b) test requires zero.
+- **Memory (M6 c):**
+  - Each branch holds one frame from the speculative pool, next to its engine arena, and frees it when reaped.
+  - `spec::memory_pressure()` aborts and frees every branch synchronously. It is callable from interrupts.
+  - CPU 0's tick polls a free-frame watermark (default 1024 frames) and calls it. Below the watermark, nothing is admitted.
+  - A signal, not only a poll, so the bound is the drop's own work (microseconds), not the tick period.
+- **Budget and power (M6 d):** `spec_budget=N` sets the governor's base allowance per 10 ms period. Power and thermal inputs are simulated (`spec::set_power`) until there are ACPI drivers.
+- **Domain barriers:**
+  - The scheduler remembers each CPU's last class and domain. A switch to or from a `Speculative` task of a different domain issues IBPB, an L1D flush and `VERW`, each only if CPUID reports it.
+  - IBPB is detected on both Intel (leaf 7) and AMD (`0x80000008`).
+  - Coarse timers inside branches are not needed yet, because no branch runs app code (THREAT_MODEL.md).
+- **Alternatives:**
+  - a worker per domain: more threads, and no simpler, because the scheduler already handles domains;
+  - speculating inside the app's own syscall, before it returns: no latency is hidden, and it lengthens the real call.
+
+### ADR-0031 — M7: the document disk, level A in the kernel, and how the demo measures
+- **Status:** Decided (2026-12-02, during M7). The user chose a real virtio-blk driver, scripted input in the kernel, an optional RAPL cross-check, and KVM with a TCG fallback.
+- **Device:**
+  - A legacy virtio-blk driver (`kernel/jako-kernel/src/blk.rs`, QEMU `virtio-blk-pci,disable-modern=on`, read-only) with one queue. A request chains up to 64 page buffers. Completions arrive by MSI-X on CPU 0, and mount-time reads poll.
+  - The unsafe parts sit in the frame layer as safe APIs:
+    - `arch::pci`: config space; I/O BARs as bounded `IoRegion`s; MSI-X routing;
+    - `arch::irq`: device vectors 0x40–0x4F;
+    - `arch::mm::dma::DmaBuf`: owned, zeroed frames with bounds-checked accessors. Pool-backed buffers are charged to a domain and promoted out of the pool on commit.
+- **Slow media is modelled in the driver, not by QEMU throttling.**
+  - `blk_model=MBPS,LAT_US` completes each request no earlier than a serial device would: latency + size / rate, after the previous request.
+  - QEMU's `-drive throttling.*` has no latency knob, and its bucket admits a burst of 10% of the rate after any idle period. That hides exactly the cold reads after think time that M7 measures.
+  - The data path stays real: DMA, interrupts and the page cache. Completions released by the model are quantized to the 1 ms tick.
+- **`/docs`:** the corpus is a ustar image, mounted read-only through a second crossing in the initramfs root (`jako_fs::tar::scan` plus an extent-backed `Fs`).
+  - File pages go through a shared page cache (1 GiB cap, FIFO eviction).
+  - A miss reads a cluster: the page and the following uncached pages of the file, up to 64 per request, the same with speculation off or on.
+  - `docs::drop_cache` gives each session a cold start.
+- **Level A:**
+  - A predicted `open` of a disk file becomes a prefetch branch: the worker reads the file's uncached pages (at most 64) into pool frames charged to the domain, and parks them.
+  - A real read that misses takes the page through `Engine::take_prefetched` and promotes the frame into the shared cache. Nothing is copied, and no other domain ever sees a page before its own domain's real read asks for it.
+  - The disk is read-only, so page versions are constant.
+- **Predicting across a trigger:**
+  - The learner gains cross-trigger rows: the first operation of an episode, keyed by the last operation before the trigger and the trigger's kind (`AppModel::predict_trigger`).
+  - The kernel asks for them when an app blocks for input. It also follows learned successors up to 3 steps ahead, multiplying the confidences (`successors`).
+  - The rows are not yet part of the exported graph format (ADR-0016); an imported model relearns them.
+- **Adaptive threshold (ADR-0025) and feedback (ADR-0024):**
+  - Each app's admission threshold starts at 0.6. Every 16 finished branches it moves 0.05 down (floor 0.25) when at least 60% were useful (committed, or served a page), and 0.05 up (ceiling 0.9) when fewer than 35% were.
+  - This is how commit and abort outcomes calibrate admission in M7. The learner's own weights are not changed by outcomes.
+- **No extension-class collapse in the kernel learner.** The kernel runs the learner with `collapse_after = 0`.
+  - M4's rule turns `notes/a.md`, `notes/b.md`, ... into `notes/<*>.md` after 64 names in a directory. That helps measure accuracy, but a collapsed template can never be resolved to a file to prefetch.
+  - The first full demo run showed it: with 500 notes, every open-next prediction had collapsed, open-next recall was 0, and only the app start gained.
+  - The per-app memory cap (1 MiB) still bounds the model. The host evaluation (M4) keeps the rule.
+- **Exact forms per app:** the `(handle, path)` an app used for a template is remembered per app, not per domain, so a new session of the same app can speculate from its first call.
+- **Input and latency:**
+  - A scripted keyboard in the kernel (`input.rs`, `INPUT_READ` = 18) releases each key a think time after the app's previous render mark (`MARK` = 19).
+  - WASM apps reach both through the `jako` import module.
+  - Latency is from release (or spawn) to the mark.
+- **Measurement (`cargo xtask demo`):**
+  - six boots: throttled, fast, and a randomized control, each with speculation off and on;
+  - a release kernel, KVM when available;
+  - one `M7` line per session, parsed into `docs/results/M7.md` and `M7.toml`, with paired bootstrap CIs.
+  - Energy is speculative CPU time × watts per busy core. The watts come from `jako-trace-harness power` (RAPL, the real learner and predictor replaying the M4 fixtures) when `energy_uj` is readable, and otherwise from an assumed 2 W, which the report states.
+- **Alternatives:**
+  - an emulated slow ramdisk: deterministic, but no real I/O path;
+  - QEMU throttling alone: bursts after idle and no latency (above);
+  - prefetching in user space: needs the predictions the kernel already has, and costs ring crossings.
+
+### ADR-0032 — M8: whole-system checkpoints, restore by restart, and the desktop
+- **Status:** Decided (2026-12-04, during M8).
+- **Step boundary:** a key the user pressed. The kernel's undo worker (`undo.rs`, an `Interactive` kernel thread) takes the checkpoint *before* it delivers the key, so step *k* is the machine as it was just before key *k*. The clock tick of the status bar is delivered without a checkpoint.
+- **Freezing the machine (`proc::freeze`):**
+  - A flag in the scheduler state makes `dispatch` park every user thread it picks instead of running it. CPUs running a user thread get a reschedule IPI. The freeze ends when no user thread is current on any CPU or still switching away (`ON_CPU`).
+  - Kernel threads keep running, and TLB shootdowns keep working, because no CPU spins with interrupts off.
+  - A user thread leaves a CPU only when it is interrupted in user mode, or when it blocks inside a syscall (sleep, yield, input, pipe read, disk read). So every frozen thread's user registers are in the trap frame at the top of its kernel stack (`arch::task::user_regs`).
+- **Registers by restart:**
+  - A thread blocked inside a syscall is saved as it was *before* the `syscall` instruction (`rip − 2`; `rax` still holds the number, because the kernel stores results only when the call returns). After a restore it executes the call again.
+  - This is sound because every blocking point blocks before it consumes or changes anything: a pipe read before it takes bytes, `INPUT_READ` before it takes a key, a disk read before it advances the offset. A restarted `SLEEP` sleeps its whole duration again.
+  - User programs are built soft-float, so the general registers, `rip`, `rsp` and the user-owned `rflags` bits are the whole register file. FPU/SSE state must join the checkpoint when user code may use it.
+- **What a checkpoint holds:**
+  - per live process: a COW `snapshot()` of its address space, its registers, a clone of its handle table, its pid, args, heap cursor, domain, class and pin;
+  - the tmpfs, as a COW snapshot (ADR-0033);
+  - the named pipes' buffered bytes (`pipe.rs`). Pipes are new kernel objects in M8, opened by name (`PIPE_OPEN` = 20), and they are how the desktop's processes talk.
+- **Restore (`undo::restore(k)`):** freeze, then end every user process. Then restore the tmpfs and the pipes, and start each process of the slot from its registers in a COW copy of the slot's space, with its old pid and domain. The slot and every newer one leave the ring.
+  - Pids and trust domains are never reused, so a restored process can't collide with a process created later. Domains now come from a counter instead of the thread id.
+  - Processes created after the step are ended. A process that exited since comes back.
+- **Never rolled back, and reported:**
+  - console (serial) bytes, logged per step and process and listed in the restore report;
+  - the clock;
+  - the RNG, which is re-seeded from `rdrand` and the TSC on every restore (`rng.rs`);
+  - speculation, which is discarded as a cache;
+  - the screen. The compositor gets `REDRAW` and draws it again from its restored state.
+- **Memory:** the ring holds 5 steps, within a budget (`undo_budget=MiB`, default 64). A slot's cost is the pages only it holds: what was written during the step after it. When the budget runs out or fewer than 16 MiB are free, the oldest steps are dropped, and the status bar says how many are left. A dropped slot's unshared frames and tmpfs pages are zeroed before they are freed.
+- **Who can restore:** only the kernel's input path (the F12 hotkey) and the kernel's own tests. No syscall restores. Reading the status (`UNDO_STATUS` = 22) needs the display handle.
+- **The desktop (M8c)** is all user space (`user/jako-desk`):
+  - `jwm`, the compositor, holds the display handle (`DISPLAY` = 21; present and volatile rectangles);
+  - `jsh` and `jnote` are its clients, over pipes. All window state lives in the compositor's memory, so a restore needs nothing from the display but a redraw.
+  - The framebuffer comes from Limine. The PS/2 keyboard is polled on CPU 0's tick, because there is no IOAPIC driver yet.
+  - The compositor declares its status bar (the clock and the undo status) volatile, and screen comparisons skip it.
+- **Alternatives:**
+  - stopping CPUs with a cross-call and snapshotting under them: TLB shootdowns from the snapshot would deadlock against the stopped CPUs;
+  - saving kernel stacks to resume threads mid-syscall: their kernel continuations reference state that a restore replaces;
+  - checkpointing only at idle points where every thread sleeps: undo would depend on app behavior;
+  - a restore syscall: any process could roll back every other one.
+
+### ADR-0033 — The tmpfs becomes a copy-on-write versioned filesystem (closes OPEN-15 for M8b)
+- **Status:** Decided (2026-12-04, during M8).
+- **Decision:** OPEN-15's recommendation, in memory. In `jako-fs::tmpfs`, every inode is an `Arc<Node>`, and every 4 KiB file page is an `Arc<Box<[u8; 4096]>>`.
+  - `clone()` is a snapshot: it copies the inode table and shares every node and page. The first change to a node after a snapshot copies that node, which is its name, child list and page list but not the pages. The first write to a page copies that page.
+  - `restore(&snapshot)` goes back to it, but the version clock never moves backwards. A version issued after the snapshot is never issued again, so a read-set entry can never match a different state.
+  - `for_each_allocation` reports what a snapshot shares, for undo's memory accounting. `wipe_unshared` zeroes a dropped snapshot's own pages.
+- **Speculation and undo share the versions,** as OPEN-15 asked: the same per-object versions validate read-sets (ARCHITECTURE §6) and identify a snapshot's state.
+- **Still open:** persistence. The filesystem lives in memory, and a reboot loses it. The same structure, written to disk with snapshot generations, is the persistent filesystem M9 needs.
+- **Alternatives:**
+  - a write-ahead journal with undo records: undo depth bounded by the journal;
+  - copying the whole tmpfs per step: costs the filesystem's size, not what was written.
+
+### ADR-0034 — M9a: the Linux personality for static binaries
+- **Status:** Decided (2026-12-04, during M9a). Builds on ADR-0020.
+- **Which ABI a program uses: ELF branding.** A native Jako program carries an ELF note named `Jako` (type 1, ABI version 1) in a `PT_NOTE` segment, which the user-space linker scripts emit. Every other static x86_64 ELF runs under the Linux personality. A `PT_INTERP` (dynamic linking) is refused until M9b. This is how FreeBSD tells its own binaries from Linux ones; Linux binaries carry no Jako-specific marker, so "unbranded means Linux" needs nothing from them.
+- **Where the code lives.** ADR-0020 asked for the Linux layer in its own crate. The portable half is `crates/jako-linux` (`no_std`, `forbid(unsafe_code)`, host-tested): the syscall effect table, errno, the initial stack, the fd table, path normalization and the memory map. The other half, `jako-kernel::linux`, executes calls against kernel objects and is also safe Rust; the only new `unsafe` is in `jako-arch-x86_64` (FPU state, MSRs, page-table ranges).
+- **One process model.** A Linux process is an ordinary `proc::Process` with `linux: Some(state)`. It has the same address space, scheduler class, trust domain, handle table and undo as a native process. `on_syscall` routes its calls to the personality. Its state (descriptors, memory map, signal table, working directory) is plain data, so an undo checkpoint clones it with the process.
+- **Capabilities.** Paths are normalized lexically (there are no symbolic links) and resolve through the process's handles: the root (read-only) or, for `/tmp` and below, the tmp handle (read-write). A write anywhere else is `EROFS`. Descriptors hold the same `KernelObject`s as handles.
+- **Memory is lazy.** `brk`, anonymous `mmap` and the 8 MiB stack reserve address ranges in the memory map; a not-present fault inside a range whose protection allows the access maps a zeroed page (the frame layer's new `demand_fault` hook). Kernel copies to and from user memory fault pages in the same way. ELF segments are mapped eagerly. `PROT_NONE` keeps a present page but clears its user bit, so its contents survive a later `mprotect`. `MADV_DONTNEED` drops anonymous pages, which come back as zeros, as on Linux.
+- **FPU/SSE and the FS base.** SSE is enabled on every CPU (CR4.OSFXSR, OSXMMEXCPT). Every user thread has a 512-byte `FXSAVE` area and an FS base, switched eagerly in `switch_to`; the kernel stays soft-float, so the registers hold the last user thread's state until the next one's is loaded. Both are part of `UserRegs`, so undo checkpoints and restores them, which closes the FPU gap ADR-0032 noted. `XSAVE` is not enabled, so AVX state does not exist and can't leak.
+- **What a Linux process sees.**
+  - `uname`: `Linux`, release `6.1.0-jako`, machine `x86_64`.
+  - uid and gid 0; `getppid` 0; the pid is the Jako pid.
+  - Descriptors 0–2 on the console. Reading it returns end-of-file, and `ioctl` answers `ENOTTY` for everything: there is no terminal layer until M9d.
+  - `stat`: modes 0755 for directories and initramfs files and 0644 for tmpfs files, owner 0, time 0 (no timestamps are stored); inode numbers shifted by one, because Linux reserves inode 0.
+  - The realtime clock counts from boot (no RTC yet), like the native clock.
+- **Honest gaps.** Unsupported calls return `-ENOSYS` and are logged once per process. Signals are recorded (`rt_sigaction`, `rt_sigprocmask`, `sigaltstack`) but never delivered: a signal a process sends itself takes its default action (end, or ignore), and one with a handler is `ENOSYS` (M9c). File-backed `mmap`, `fork`/`execve`/`wait4`, pipes and `poll` are M9b.
+- **The acceptance test.** The unmodified busybox 1.35.0 static musl build from busybox.net, pinned by SHA-256 and cached by xtask in `build/cache/` (`JAKO_BUSYBOX` overrides it, `JAKO_OFFLINE` never downloads). The cases live in `initramfs/etc/m9a/cases.txt`, a format shared by the boot test and `cargo xtask m9a-reference`, which runs the same binary on a Linux host and compares output and exit status byte for byte.
+- **Alternatives:**
+  - choosing the personality by path (`/linux/...`) or by a flag on the command line: fragile, and a Linux program copied elsewhere would run with the wrong ABI;
+  - a Linux note on Linux binaries: they don't carry one, which is the point of running them unmodified;
+  - eager mapping of every `mmap` and the whole stack: costs memory for address space programs only reserve;
+  - lazy FPU switching with CR0.TS: saves an `FXSAVE` per switch, but adds a trap on first use and is a known source of state leaks (LazyFP, 2018);
+  - building busybox from source in xtask: needs a musl cross toolchain on every host for no gain in what is tested.
+
+### ADR-0035 — The four domains: `/os`, `/cfg`, `/data`, `/scratch` (closes OPEN-16)
+- **Status:** Decided (2026-12-05). The user accepted the recommended names.
+- **Decision:** the native namespace has four domains, laid out in ARCHITECTURE §15:
+  - `/os`, the read-only OS image;
+  - `/cfg`, configuration overrides on top of `/os/defaults`;
+  - `/data`, durable data;
+  - `/scratch`, ephemeral data with lifespans.
+- **The Linux view** is a projection, resolved by the namespace layer (ARCHITECTURE §15.3), never by symbolic links on disk.
+- **Namespaces are kernel objects:** tables of directory capabilities, inherited like handles, and only ever narrowed.
+- **`/tmp`** is scoped per session and inherited by child processes.
+- **`/var/tmp`** does not survive a reboot. This is a documented difference from Linux.
+- **Why these names:** `/sys`, `/var` and `/run` would collide with what Linux programs expect at those paths.
+- **Alternatives:** see OPEN-16.
+
+### ADR-0036 — JakoFS: our own filesystem, with Linux file semantics (closes OPEN-17)
+- **Status:** Decided (2026-12-05). The user asked for our own filesystem, on the condition that existing Linux programs work on it unchanged.
+- **Decision:** JakoFS is our own CoW filesystem (the scope is in OPEN-17's recommendation). Its inode versions are the counters speculation and undo already use.
+- **"Compatible with Linux programs"** means *semantics*, not the on-disk format. Through the Linux personality, a program sees what it would see on ext4 or btrfs:
+  - owners, modes, and timestamps in nanoseconds;
+  - hard links and symbolic links;
+  - atomic `rename` with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`;
+  - sparse files, `fallocate` and hole punching;
+  - xattrs;
+  - `flock` and POSIX locks;
+  - `fsync` and `fdatasync` that guarantee durability;
+  - shared writable `mmap`;
+  - case-sensitive names of up to 255 bytes, and files larger than 4 GiB;
+  - `statx` and `d_type`;
+  - later, `inotify` (for editors and build tools).
+- **Acceptance:** the pjdfstest POSIX suite, with documented exceptions, plus `tar` and `git` round trips (ROADMAP M11).
+- **Not compatible:** Linux cannot mount a JakoFS partition. Data moves between the two through the formats Jako also implements:
+  - FAT32, read and write;
+  - ext4, read-only at first.
+
+  A Linux FUSE driver for JakoFS is possible later, because the host-side `jakofs` code already exists for xtask.
+- **Alternatives:**
+  - using ext4 as the system filesystem: full on-disk compatibility, but no snapshots and no shared versions;
+  - btrfs: far too large to implement.
+
+### ADR-0037 — Trial boots and automatic rollback (closes OPEN-18)
+- **Status:** Decided (2026-12-05). The user left the choice to us.
+- **Problem:** Limine boots the default entry of `limine.conf`, and it has no boot counter. If a new OS version broke early in its boot, the machine could keep booting the broken version.
+- **Decision:** a new version is never made the default until it has proven it works. How it is tried depends on the firmware.
+  - **UEFI** (most machines in the target range):
+    - Each generation has its own Limine copy and `limine.conf` under `\EFI\jako\<gen>\`, with a UEFI boot entry.
+    - The upgrade sets the standard `BootNext` variable to the new generation's entry. The firmware uses `BootNext` once and clears it, so any failure, even a panic on the first instruction, means the next boot is the old generation.
+    - After the health check, the new version moves `BootOrder` to itself.
+    - *To verify in M12:* Limine reads the `limine.conf` next to its EFI executable. If it doesn't, each copy gets its configuration embedded.
+  - **BIOS** (no one-shot boot exists):
+    - **Revert first, confirm later:** the new version's first act, once the ESP is writable, is to point `limine.conf` back to the previous generation. After the health check, it points it to itself.
+    - A failure *before* that first write loops into the broken version until the user picks an older one from the Limine menu, which always lists the previous generations with a timeout. This window is documented and kept short.
+  - **OS userland** (most upgrades): the kernel picks the `/os` generation itself, using a try counter in the JakoFS superblock. A userland failure therefore rolls back on either firmware.
+- **The health check:** the desktop is up, `/data` is mounted, and the services are running. A rollback restores the generation's `/cfg` and `/data/system` snapshots, and never touches the user's data in `/data`.
+- **Alternatives:**
+  - revert-first on UEFI too: needlessly leaves the window open where firmware can close it;
+  - our own boot stage that counts boots: it closes the BIOS window too, but adds a boot component to maintain. Reconsider if the BIOS window causes problems in practice.
+
+### ADR-0038 — Hardware target: x86_64 PCs from 2011 to 2026 (closes OPEN-19)
+- **Status:** Decided (2026-12-05). The user asked for the most common standards, enough to run on any machine from the last 10–15 years.
+- **Firmware:**
+  - legacy BIOS (including UEFI with CSM), UEFI x86_64, and 32-bit UEFI (`BOOTIA32.EFI`, which Limine supports);
+  - one hybrid ISO, and one installed disk layout (GPT, a BIOS boot partition, a FAT32 ESP, JakoFS) that boots under every one of them.
+- **Secure Boot:**
+  - Machines sold since 2012 ship with it on. Limine and the kernel are not signed by Microsoft, so for now the installer detects Secure Boot, explains it, and asks the user to turn it off.
+  - **Later:** sign Limine and the kernel with a Jako key that the user enrolls (Limine supports config and kernel hashes).
+  - A Microsoft-signed shim is unscheduled.
+- **CPU:** x86-64 with SSE2 only (no AVX assumed; XSAVE stays off, as in ADR-0034), and x2APIC. ACPI tables are parsed for the APICs, power-off and reset, PCIe ECAM, and timers.
+- **Required drivers:**
+  - AHCI and NVMe (virtio for QEMU);
+  - i8042 (built-in laptop keyboards, and PS/2 emulation on BIOS machines);
+  - xHCI with USB HID (UEFI-only machines have no PS/2 emulation);
+  - the firmware framebuffer (GOP or VBE);
+  - the CMOS RTC.
+- **Known gaps, stated in the hardware report:**
+  - I2C-HID touchpads (many laptops from 2016 on) don't work, so those need a USB or PS/2 mouse;
+  - no Wi-Fi;
+  - no GPU acceleration;
+  - no mode switching on real hardware (the firmware's resolution is used);
+  - EHCI-only USB without BIOS emulation (some 2011 machines) doesn't work;
+  - eMMC is not supported.
+  - Wired networking (Intel e1000e/igc and Realtek r8169) comes with M9e.
+- **How it is tested:** the QEMU matrix in ROADMAP M13a and M13b, plus a real-hardware log in `docs/results/HARDWARE.md`.
+- **Alternatives:**
+  - UEFI only: simpler, but loses most machines from 2011 to 2013, and any machine set to CSM;
+  - BIOS only: Intel removed CSM in 2020, so most new machines couldn't boot it.
+
+### ADR-0039 — U1: the theme layer, host-baked fonts, and our own rasterizer
+- **Status:** Decided (2026-12-05, during U1). Implements ARCHITECTURE §16 and OPEN-21's contract; OPEN-20 stays open for U3.
+- **The crate:** `crates/jako-theme` (`no_std`, `forbid(unsafe_code)`, `MIT OR Apache-2.0` so apps can link it, host-tested). It holds:
+  - the theme file (a TOML subset that is valid TOML, parsed without a dependency);
+  - the token registry (`Color`, `Size`) with a default per token;
+  - the slot registry (`font/ui`, `font/mono`, `wallpaper/default`, `cursor/default`, `icon/<group>/<id>`);
+  - the font-atlas (`.jfa`) and image (`.jim`) formats;
+  - a glyph rasterizer and a small canvas;
+  - the fallback 8x8 font, moved here from `jako-desk`.
+- **A broken theme never stops the desktop.** Parsing never fails: a bad line, an unknown token or slot, or an out-of-range value is a warning, and the token keeps its default. The build (`cargo xtask`) is stricter: a shipped theme with any warning fails it.
+- **Fonts are baked on the host.** `cargo xtask` rasterizes each font slot into an atlas at the theme's size (`font-ui`, `font-mono`), covering ASCII, Latin-1, general punctuation, arrows, box drawing and geometric shapes. PNG slots become raw images. The OS needs no font parser or image decoder yet. Runtime rasterization can come later with the same rasterizer.
+- **Our own rasterizer.** `ab_glyph` is `Apache-2.0` only, which `deny.toml` rejects (not GPL-2.0-compatible), and `fontdue` is not available offline.
+  - The rasterizer is the signed-area accumulation method of font-rs and stb_truetype v2, about 150 lines: lines, quadratic and cubic curves, the non-zero rule, and no float math library.
+  - Outlines come from `ttf-parser` (`MIT OR Apache-2.0`) in xtask only.
+  - Host tests check coverage area against exact areas (a square, a circle from four cubics, a hole).
+- **Shipped assets:** Noto Sans and Noto Sans Mono (OFL-1.1; the license is next to the fonts in `assets/fonts/noto/OFL.txt` and in `LICENSES/fonts/OFL-1.1`).
+- **Shipped themes:**
+  - `jako-dark`, the default;
+  - `jako-light`;
+  - `fallback`, which is empty on purpose and is the test that every token and slot falls back.
+- **How a theme is chosen:** the kernel's `theme=` reaches `jwm` as its second argument (`cargo xtask run --theme=NAME`). U4 moves the choice to `/cfg`.
+- **Intake** (`cargo xtask assets intake DIR`) writes `DIR/INTAKE.md`, a report with:
+  - each file's kind, its proposed slot and a conversion check (does the font bake, does the PNG decode);
+  - candidates that compete for the same slot;
+  - a proposed `[slots]` block;
+  - the slots still missing.
+
+  It changes nothing, and it fails, after writing the report, when the batch has no license file. SVG has no rasterizer yet, so an SVG is reported as needing a PNG export rather than converted silently.
+- **`cargo xtask screenshot`** boots the desktop without a window, can type keys through QEMU's monitor, and saves a PNG. Design checkpoints use it.
+- **Alternatives:**
+  - `ab_glyph` or `fontdue` in the desktop: the license problem above, and a font parser in every client;
+  - shipping only bitmap fonts: no way to honour a designer's font;
+  - a theme language with inheritance: more than U1 needs, and harder to diff.
+
+### ADR-0040 — M10: namespaces, the four domains in one tmpfs, overlays and symbolic links
+- **Status:** Decided (2026-12-05, during M10). Implements ADR-0035.
+- **One tmpfs holds every writable domain** until M11: `cfg/`, `data/` and `scratch/` are its top-level directories (`vfs::DOMAIN_DIRS`), laid out at boot. One copy-on-write snapshot therefore covers all of them, and undo (M8b) needs no change. M11 moves `cfg` and `data` to disk; `scratch` stays in RAM.
+- **Namespaces are kernel objects of synthetic directories** (`namespace.rs`). Their entries are nodes of the image, the tmpfs, the document disk or the devices. A namespace is built once per `(session, view)`, never changes, and never reuses an id. A process's root handle names one.
+  - Native processes see `/os` (the image), `/cfg`, `/data`, `/scratch`, and `/docs` while a disk is attached.
+  - Linux processes see the classic tree of ARCHITECTURE §15.3.
+  - The image's `etc/` moved to `defaults/etc/`.
+- **The root handle is read-write.** What a path reaches decides whether it can be written: the image and the namespace tables are read-only (`ReadOnly`/`EROFS`), and the tmpfs domains are not. The tmp handle names the session's `/tmp`.
+- **Sessions:** the desktop starts one; kernel-started programs join the boot session unless told otherwise (`proc::spawn_program_in`). `scratch/session/<id>` is removed when a session ends.
+- **Path resolution** moved into a portable walker (`jako_fs::ns`), component by component.
+  - `..` uses the walk's own stack: `NotCapable` above a handle's directory, `/` at a namespace root.
+  - A symbolic link is expanded where it is found, with at most 40 per walk (`Loop`). A relative link continues from its directory. An absolute link restarts only in a root walk.
+  - A host property test checks, on random trees with random links, that no walk from a handle ever reaches a node outside it.
+- **`/etc` is an overlay** (`jako_fs::overlay`) of the image's `defaults/etc` under `/cfg/system/etc`:
+  - the upper name wins;
+  - writing an image file copies it up;
+  - removing one leaves a whiteout (`.wh.<name>`), hidden from lookups and listings;
+  - every image directory is mirrored into the upper layer at boot, so creating a name is always a plain tmpfs create.
+  - `cfg diff` (`CFG_DIFF` = 23, and the `cfg diff` command in `jsh`) lists the upper layer against the image: `A`, `M` or `D` and the path. A copy-up whose bytes equal the image's is no change.
+- **Symbolic links live in the tmpfs** (a new node kind; `FileKind::Symlink`, `Errno::Loop`). The image has none yet: the tar reader still rejects them, and M9b adds them for `ld.so`'s library links. The Linux personality adds `symlink`, `symlinkat`, `readlink`, `readlinkat` and `lstat` (`AT_SYMLINK_NOFOLLOW`).
+- **Devices:** `/dev/null`, `zero`, `random`, `urandom`, with Linux's major 1 numbers. `/proc` and `/sys` are empty directories until M9b.
+- **Lifespans:**
+  - `scratch/cache` is emptied first when memory runs low (before undo drops steps);
+  - `scratch/session/<id>` ends with its session;
+  - `scratch/boot` is in RAM, so a reboot clears it.
+- **Honest gaps:**
+  - The Linux personality still normalizes `..` lexically before the walk (as `cd -L` does), so `a/link/..` means `a`, not the link target's parent. The kernel walk itself is physical.
+  - `/var/tmp` does not survive a reboot (ADR-0035).
+  - There is no `chmod`, owner or timestamp yet (M11).
+- **Alternatives:**
+  - symbolic links on disk for the Linux view: they clutter the native tree;
+  - one tmpfs per domain: undo would need a snapshot per filesystem and a consistent cut between them;
+  - an overlay with lazily created upper directories: needs parent chains in nodes, which are `Copy` handles today.
+
+### ADR-0041 — M9b: dynamic Linux programs, the process model, and a host userland
+- **Status:** Decided (2026-12-05, during M9b). Builds on ADR-0034 and ADR-0040.
+- **Loading** (`jako_linux::elf`, `jako-kernel::linux::exec`):
+  - Static and dynamic, fixed-address and position-independent ELF executables are accepted. A PIE loads at `0x5555_5555_4000`. The interpreter named by `PT_INTERP` (glibc's `ld.so`) is read through the process's own namespace and loaded at `0x7f00_0000_0000`. The thread starts there with `AT_BASE`, `AT_PHDR` and `AT_ENTRY` set.
+  - Segments are mapped eagerly and copied. Pages two segments share get the union of their permissions.
+  - A `#!` script runs its interpreter, up to four levels deep.
+- **File mappings:**
+  - private ones, and shared read-only ones, are a copy of the file's bytes made at `mmap` time; `ld.so` and git rely on them;
+  - shared writable mappings are refused (`ENOSYS`, logged) until JakoFS can write them back (M11).
+- **Processes:**
+  - `fork`, `vfork` and `clone` without `CLONE_VM`/`CLONE_THREAD` give a child with a copy-on-write snapshot of the address space (M2), a copy of the descriptor table, and the parent's session.
+  - `vfork` and `clone(CLONE_VM|CLONE_VFORK)` (glibc's `posix_spawn`) are plain copies too. That is harmless for a child that only calls `execve` or `_exit`. glibc's `clone3` and `rseq` get `ENOSYS` and fall back.
+  - `execve` builds the new image and then starts it in a new thread with the same pid (`proc::exec_current`, the mechanism undo's restore already uses); the old thread ends without an exit status.
+  - `wait4` reaps children by pid, and orphans are reaped by the kernel.
+  - Console output of a process's descendants is captured into the buffer of the process the kernel started, so a test sees a script's whole output.
+- **Pipes** (`pipe`, `pipe2`) are anonymous pipe objects.
+  - Whether an end is still held is found by scanning the live processes' descriptor tables, never by counting opens and closes, so it stays right across `fork`, `exec`, crashes and undo restores.
+  - A read is end-of-file when no writer is left. A write with no reader ends the writer with `SIGPIPE`'s default action, unless it ignores `SIGPIPE` (then `EPIPE`).
+  - Writes can be partial, and block while the pipe is full. Closing an end, or a process ending, wakes the pipe's waiters.
+- **Filesystem:**
+  - `rename` (tmpfs and overlay, atomic, replacing the target);
+  - symbolic links in the image (the tar reader accepts them);
+  - `link` is `EPERM` (git falls back to `rename`);
+  - `chmod`/`chown`/`utimensat` succeed and change nothing until JakoFS stores modes and times (M11).
+- **The Linux userland is part of the image** (`linux/usr`, usr-merged; `/bin`, `/lib`, `/lib64` and `/usr` map onto it):
+  - busybox, with a link per applet;
+  - **bash, make and git imported from the host** with their shared libraries and `ld.so` (`xtask/src/userland.rs`). These are unmodified host binaries, not pinned and never published: the image is built and tested locally.
+  - The expected outputs of the M9b cases come from running the same binaries on the host, with the same busybox applets on `PATH`, so the comparison is exact on any host.
+- **gcc is a separate image** (`cargo xtask m9b-gcc`). The toolchain is about 70 MB (cc1 alone is 46 MB): the driver, cc1, as, collect2, ld and the LTO plugin, with start files, libraries, linker scripts and only the headers `gcc -M` lists. Booting that four times per `test-boot` would cost too much, so the default image skips the gcc case and says so.
+- **Honest gaps (M9c and M9d):**
+  - descriptors copied by `fork` don't share their file offset with the parent's;
+  - signals are still not delivered (no `SIGCHLD`, no handlers, no `alarm`);
+  - there are no threads;
+  - `/proc` is empty;
+  - there is no `poll` or `select`;
+  - there are no terminals.
+- **Alternatives:**
+  - building bash, make and git from source with a musl toolchain: no such toolchain is available offline, and it would test different binaries from the ones people run;
+  - a real `vfork` that shares memory: it needs `CLONE_VM` (M9c);
+  - reference counts on pipe ends: they drift whenever a process is copied or restored by something other than `fork`.
+
+### ADR-0042 — M11a: JakoFS persists the tmpfs with copy-on-write commits
+- **Status:** Decided (2026-12-05, during M11). Implements the first half of ADR-0036. M11 is split, like M9:
+  - **M11a:** durable, crash-safe, checksummed `/cfg` and `/data`;
+  - **M11b:** paging file data on demand, a B-tree for metadata, owners/modes/timestamps, hard links, xattrs, locks, pjdfstest, FAT32 and read-only ext4.
+- **The working copy stays the tmpfs** (ADR-0033). A commit takes a copy-on-write snapshot under the tmpfs lock (instant) and writes it with no lock held:
+  1. the data pages not already on disk (recognized by page identity; JakoFS keeps the last committed snapshot alive, so a page's identity can't be reused while its block is on disk);
+  2. the metadata as a stream, listed by a chain of index blocks;
+  3. a flush;
+  4. a superblock in the next of four slots;
+  5. a flush.
+- **Nothing a committed generation uses is overwritten.** A block is reused only when neither of the last two generations refers to it.
+- **Mount** takes the newest superblock that passes its checksum. Because every commit flushes before writing its superblock, a valid superblock always points at a durable tree. So a checksum failure *under* a valid superblock is real corruption: it is reported (`Corrupt(block)`) and the disk is not mounted, rather than silently rolling back to older data.
+- **Integrity:** every pointer carries the CRC32C of its block.
+- **Disks:** the virtio-blk driver now drives several disks, with writes and `FLUSH` (`VIRTIO_BLK_F_FLUSH`). A disk's role comes from its contents:
+  - a JakoFS superblock means the data disk;
+  - a blank disk is formatted only with `data_disk=format` (the test kernel always does it on the fresh disk xtask gives it);
+  - anything else is the `/docs` image.
+- **When commits happen:** `sync`, `syncfs`, `fsync` and `fdatasync` commit, and a flusher thread commits every 2 s while anything changed. Undo works on the tmpfs as before; a restore followed by a commit puts the restored state on disk.
+- **Honest limits:**
+  - the persisted tree is loaded whole at mount;
+  - metadata is rewritten whole per commit;
+  - writes are one block per request;
+  - no owners, modes or timestamps yet;
+  - `/scratch` is never persisted (by design).
+- **Alternatives:**
+  - a B-tree now: more code before anything was durable;
+  - a journal over the tmpfs: undo depth bound to the journal, and no free snapshots;
+  - per-file sync: a commit is cheap enough (only changed pages plus metadata) to make every sync a whole-domain commit.
+
+### ADR-0043 — U2: ACPI, the I/O APIC, interrupt-driven PS/2, and the pointer
+- **Status:** Decided (2026-12-05, during U2).
+- **ACPI** is parsed by a new portable crate, `crates/jako-acpi` (RSDP, XSDT/RSDT, MADT, with every checksum and length checked; host-tested). The frame layer copies tables out of physical memory through a one-page window (`arch::acpi::read_phys`); Limine gives the RSDP's physical address. M13a adds the FADT, MCFG and HPET to the same crate.
+- **The I/O APIC** is programmed from the MADT: `arch::acpi::route_isa(irq, vector)` honours the ISA interrupt overrides (GSI, polarity, trigger) and sends the interrupt to CPU 0.
+- **PS/2:**
+  - the i8042 gets the mouse enabled (defaults, then streaming) and both interrupts on;
+  - IRQ 1 and IRQ 12 share one device vector, and every byte goes to the kernel marked keyboard or mouse;
+  - without an I/O APIC the keyboard stays polled, as in M8;
+  - key repeat is the keyboard's own typematic repeat.
+- **Pointer records** on the `wm` pipe: `[0xFE, buttons, dx, dy]` (relative, `dy` down).
+  - The undo worker coalesces moves.
+  - A button **press** is an undo step (a click is one step); moving and releasing are not, so moving the mouse never fills the ring.
+- **The compositor owns the pointer:** position, buttons and focus are in `jwm`'s memory, so undo restores them.
+  - It draws the cursor (`cursor/default`, or a generated arrow) on pixels it composes from its own state (bar, windows, desktop), so it never needs to read the screen back. The cursor is drawn last in every frame.
+  - A left press focuses the window under the pointer.
+- **Tests drive the real interrupt path:** the i8042 commands `0xD2` and `0xD3` make the controller deliver a byte as if from the keyboard or the mouse, which raises the same IRQ as a real one.
+- **`cargo xtask screenshot`** takes `mouse_move DX DY` and `mouse_button N` among its keys.
+- **Alternatives:**
+  - polling the mouse too: costs a tick of latency and loses bytes under load;
+  - absolute pointer coordinates from the kernel: the position would be kernel state outside undo;
+  - reading the framebuffer back under the cursor: slow, and it would capture another cursor.
+
+### ADR-0044 — U3: retained widget trees instead of shared-memory surfaces; floating windows
+- **Status:** Decided (2026-12-05, during U3). Changes the plan of ROADMAP U3 and narrows OPEN-20.
+- **Why not shared-memory surfaces:** undo checkpoints every address space as its own copy-on-write snapshot. A page shared between an app and the compositor would come back as two private copies after a restore, and the window would stop updating. Keeping surface pages in a kernel object instead would make every frame a kernel-checkpointed object, for no gain the desktop needs yet.
+- **Decision: retained widget trees.**
+  - An app describes its window as a tree (`jako-ui`: column, row, text, monospaced log, button, text field, spacer) and sends its wire form whenever it changes (`Msg::Ui`).
+  - The compositor lays it out, draws it with the theme's tokens, and reports clicks to the app as key codes (`0xE000 | id`).
+  - A window's whole state is in the compositor's memory, so undo restores windows with no extra work.
+  - `jako-ui` is portable and host-tested (wire form, layout, hit-testing, rendering). The kernel's tests use the same layout code to find a widget on screen.
+- **New theme tokens** (additive): `button`, `button-text`, `field`, `field-focus`.
+- **Windows** float in a z-order:
+  - they are tiled only when windows open or close (or the workspace changes), so a window the user moved never makes the others move;
+  - dragging the title bar moves a window, and dragging the grip in its bottom-right corner resizes it (at least 160×100);
+  - a click raises and focuses;
+  - the close box sends the app `CLOSE`;
+  - F1–F4 switch between four workspaces.
+  - A press is an undo step (U2), so F12 puts a moved window back.
+- **Apps:** `jnote` is a toolkit window (a character count, a Clear button, the note); `jsh` stays a text window.
+- **Still open (OPEN-20):** pixel content (images, a canvas). It will come as an image widget whose pixels the app sends, keeping the same undo property.
+- **Alternatives:**
+  - shared-memory surfaces: see above;
+  - the client draws and sends whole frames through the pipe: far more bytes per change, and the 8 KiB message limit.
+
+### ADR-0045 — M9c: Linux threads, futexes and signal delivery
+- **Status:** Decided (2026-12-05, during M9c).
+- **Threads are process records.** A thread is a scheduler record of its own with the same `tgid`; `pid` is the thread id. Threads share:
+  - the address space (one handle);
+  - the *group state*, `Arc<IrqSpinLock<Linux>>`: descriptors, directory, memory map, handlers, umask, alarm.
+  - Each thread has its own `ThreadSig`: mask, alternate stack, pending set, `clear_child_tid`, robust list.
+  - The group lock is only ever taken after the scheduler's lock is released, never inside it, so there is no lock order to get wrong.
+- **Undo** keeps sharing: a checkpoint takes one copy-on-write snapshot per distinct address space and one copy per group, and a restore makes one copy of each again for all the threads that shared it.
+- **Exit:** `exit` ends a thread, clearing and futex-waking its `clear_child_tid`; the last thread, `exit_group` or a fatal signal ends the group. The leader's record carries the status, `wait4` reaps a group only when no thread of it is alive, and the parent gets `SIGCHLD`.
+- **Futexes:** one kernel table of waiters keyed by (address space, address). `WAIT` checks the value and queues in one step under the table lock (the word is faulted in first), so a wake cannot be lost. `WAKE`, the bitset forms and `REQUEUE`/`CMP_REQUEUE` are supported; a wait ends on a wake, a signal (`EINTR`) or a timeout.
+- **Signal delivery** happens in a new frame-layer hook that runs on every return to user mode (`Hooks::user_return`):
+  - the lowest unblocked pending signal is taken;
+  - ignore, the default action (ending the group; stop/continue wait for M9d), or a handler;
+  - a handler gets a Linux-layout `rt_sigframe` built by the portable `jako_linux::signal` (host-tested), on the alternate stack with `SA_ONSTACK`;
+  - `rt_sigreturn` restores registers, FPU state and mask from it.
+- **Interrupted calls:** pipe reads and writes, `wait4`, `nanosleep`, `pause`, `rt_sigsuspend` and futex waits return `EINTR` when a signal is pending. With `SA_RESTART`, `read`, `write`, their vector and positional forms, and `wait4` run again: the frame's `rax` gets the call number back and `rip` steps back over `syscall`.
+- **Timers:** `alarm` and `setitimer(ITIMER_REAL)` are a deadline per group, checked on return to user mode and in every interruptible wait (resolution: one scheduler tick).
+- **Alternatives:**
+  - a separate thread object inside a process record: every scheduler path that looks up "the process" by thread would need a second level;
+  - delivering signals from the system call path only: a thread spinning in user mode would never see `SIGALRM` or `SIGTERM`.
+- **Not yet:** stopped processes and job control (M9d), `signalfd`, POSIX per-process timers (`timer_create`), real-time signal queueing (a pending signal is a bit, as for standard signals), robust-futex cleanup at exit.
+
+### ADR-0046 — M9d: pseudo-terminals, job control, and waiting on many descriptors
+- **Status:** Decided (2026-12-05, during M9d).
+- **The line discipline is portable** (`jako_linux::tty`, host-tested): termios and window size in the ioctl layouts, canonical editing (erase, word erase, kill, `^D`, literal next, UTF-8-aware erase), echo with `^X` for control characters, `ICRNL`/`ONLCR`, `VMIN`/`VTIME`, and the signal characters, which it returns for the kernel to post. The kernel module only moves bytes and posts signals.
+- **Ptys:** `/dev/ptmx` opens a master; `/dev/pts/N` the slave after `TIOCSPTLCK`; `/dev/tty` the controlling terminal. The paths are served before the namespace walk, so no view needs a `/dev/pts` directory. The `TCGETS` and `TCGETS2` families (glibc 2.44), window size with `SIGWINCH`, foreground group, `TIOCSCTTY`/`TIOCNOTTY`, `FIONREAD`, flushing; unknown requests are logged.
+- **Hang-up by liveness:** an end is open while a live process holds a descriptor for it, the same scan as for anonymous pipes (`any_desc`). Without a master, the slave reads end of file and writes `EIO`; with every slave closed after one opened, the master reads `EIO` and polls `POLLHUP`.
+- **Sessions, groups, job control:** `pgid`, `sid` and the controlling terminal are group state (0 meaning the process's own id), inherited by `fork` and kept by `exec`. A stop signal's default action parks every thread of the group on its way back to user mode until `SIGCONT` or `SIGKILL`; the parent gets `SIGCHLD` and `wait4` reports stops (`WUNTRACED`) and continues (`WCONTINUED`) once. `kill` reaches process groups.
+- **Waiting:** `poll`, `ppoll`, `select`, `pselect6`, `epoll` (level-triggered; `EPOLLONESHOT`) and `eventfd` compute readiness from object state on each check, and re-check once per scheduler tick (1 ms). That cannot lose a wake-up, and costs at most a millisecond of latency. The price is that a waiting process is woken once per tick; wait queues can replace the polling without changing any interface.
+- **Ignored signals are dropped when sent** (a fix to M9c found here): a signal whose disposition ignores it (`SIG_IGN`, or the default for `SIGCHLD`, `SIGWINCH`, `SIGURG`, `SIGCONT`) and that the thread doesn't block is never made pending, and `signal_pending` counts only signals that will act. Before, a child's `SIGCHLD` interrupted the parent's `waitpid` with `EINTR`, as Linux never does.
+- **Tests run real programs against Linux:** a C test of the line discipline, job control and polling, and `ptyrun`, which types scripted keys at any program on a pty. Both are built with the host's gcc and run on the host for the reference. nvim (with its runtime, less its manual and tutor), less and htop are imported from the host when it has them; their cases are skipped otherwise.
+- **Alternatives:**
+  - a kernel virtual console on the framebuffer first: U5's terminal emulator will be a client of the pty master, so ptys come first and serve both;
+  - wait queues on every object now: more code and more places to lose a wake-up, for latency the tests can't see.
+- **Not yet:** `SIGTTIN`/`SIGTTOU` for background groups, orphaned-group rules, `SIGHUP` when a session leader exits, undo of pty/eventfd/epoll state (they are kernel tables outside the checkpoint), `signalfd`/`timerfd`, sockets (M9e; nvim's server socket fails quietly).
+
+### ADR-0047 — U4: Files and Settings, apps started by the compositor
+- **Status:** Decided (2026-12-05, during U4).
+- **Starting apps:** a new system call, `LAUNCH = 24`, starts one of a fixed list of desktop apps (`keys::APPS`: Files, Settings) in the desktop session, in a new window. Only the holder of the display handle (the compositor) can call it. F5 and F6 reach the compositor as `LAUNCH + n` key codes. A started app's window takes the focus. The boot layout (shell and notepad) doesn't change, so earlier screen tests stand.
+- **Settings are files in `/etc`:** `/etc/jako/desktop.conf` (natively `/cfg/system/etc/...`) over the image's default in `/os/defaults/etc`. The format and schema are in a portable, host-tested crate, `jako-settings` (`key = "value"` lines; editing keeps comments).
+  - Each setting shows its value and its default.
+  - "Changes" is `cfg diff`, the M10 overlay diff.
+  - Before every change, the file as it was is kept as version `NNNN` in `/cfg/system/history/jako_desktop.conf/`. Restoring a version is itself a change (so it is kept too), and nothing is lost. "Defaults" removes the file.
+  - Because these are files in `/cfg`, JakoFS persists them (M11) and undo covers them (M8).
+- **Applying:** Settings sends the compositor a `Settings` message; the compositor rereads the file and restyles everything at once: theme tokens, wallpaper, cursor and every window, plus the clock. At boot a theme on the kernel command line still wins (the U1 tests and `--theme`).
+- **Files:** browses `/data`, starting in `/data/workspaces`. A workspace is a folder there. A snapshot copies a workspace to `/data/snapshots/<workspace>/NNNN`; restoring replaces the workspace's contents with the latest one. Copies are simple and visible as files; JakoFS can later make them copy-on-write (OPEN-22).
+- **Keys mirror the buttons**, so every action is reachable without the pointer, and scripted sessions don't depend on layout.
+- **Alternatives:**
+  - one settings database instead of files in `/etc`: Linux programs and `cfg diff` already understand files;
+  - JakoFS generations as settings history: it keeps only the last two commits, and a user's history shouldn't depend on when commits happened;
+  - starting Files and Settings at boot: changes every existing screen test's layout.
+
+### ADR-0048 — M12: the boot disk, generations in slots, upgrades by single-sector writes
+- **Status:** Decided (2026-12-05, during M12a and M12b). Refines ADR-0037.
+- **The boot disk** (`jako-disk`, a portable crate host-tested against `mkfs.fat`, `fsck.fat` and 7-Zip): a GPT with a BIOS boot partition, a FAT32 ESP and a JakoFS partition. `cargo xtask disk` writes it with the same code the kernel uses to update it, so the two cannot disagree about the format.
+- **Generations in slots:** the ESP keeps up to 3 generations, each in `/jako/gen-N/` (kernel, initramfs, and a manifest with their SHA-256 and sizes). `limine.conf` has a fixed layout: a header sector (`default_entry`) and one sector per slot; a free slot holds a placeholder, so entry numbers never shift. A kernel knows which generation it is from `gen=N` on its command line.
+- **Every switch is one sector:** the default and a slot's entry are each rewritten in place (`Fat::overwrite`), and so is the upgrade state, `/jako/state` (`idle`, `trial`, `trying`, `failed`; the good slot; the trial slot; the generation a rollback came from). A power cut leaves the old sector or the new one.
+- **The order of the writes** makes every prefix mean exactly one thing (the table in `kernel/jako-kernel/src/upgrade.rs`):
+  - the old generation frees the target slot, writes the files, reads them back against the manifest, snapshots `/cfg` into `/data/system/upgrade/cfg-before`, lists the slot, writes `trial`, then makes the new slot the default;
+  - the new generation's first act is `trying`; then it points the default back to the old one (revert first);
+  - after its health check it writes `idle` with itself as good, then makes itself the default; a failed check writes `failed` and reboots;
+  - the old generation, finding `trying` or `failed`, restores `/cfg` from the snapshot and writes `idle` with `rolled_back_from`. A generation that was rolled back is not staged again from the same bundle.
+- **`trying` before reverting:** if the trial reverted first, the old generation could not tell "the default switch was cut off" (arm again) from "the trial reverted and then died" (roll back). With `trying` first, a second boot of the trial means its first attempt died, and it fails itself.
+- **Updates come as bundles:** a plain ustar archive written raw to a disk (marker, manifest, kernel, initramfs), recognised by its first sector. `cargo xtask bundle N` makes one.
+- **The health check** for now: `/data` is mounted, the initramfs is, and the running generation's files match its manifest. The desktop and services join it as they gain a check.
+- **Testing power loss:** a test kernel cuts the power (QEMU status 37) after the durable step the bundle's marker names; `cargo xtask test-upgrade` clears the cut and boots again until the test kernel settles.
+- **Not yet:**
+  - UEFI `BootNext` (ADR-0037). Until it exists, UEFI also uses revert first, so a generation that dies before its first write (`trying`) is booted again until the user picks another from the Limine menu, on either firmware;
+  - `/data/system` beyond the `/cfg` snapshot, and migrations (there are none yet);
+  - a signed Merkle root for `/os` (the manifest's hashes check integrity, not origin).
+- **Alternatives:**
+  - a journal of the upgrade on the data partition: the boot path would need JakoFS before it knows which generation to trust;
+  - rewriting `limine.conf` whole: FAT gives no atomic rename, so a cut could leave no configuration at all.
+
 ---
 
 ## Open (each has a recommendation)
@@ -413,8 +874,8 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - per-CPU syscall scratch slots.
 - **Recommendation:** add SMP after M3 and before M6. Core scheduling for trust domains (ARCHITECTURE §8) needs it.
 
-### OPEN-15 — Writable versioned filesystem (needed for M8b file undo)
-- **Current state:** M6 adds a non-persistent versioned RAM filesystem (ADR-0028). The persistent filesystem is still open.
+### OPEN-15 — Writable versioned filesystem (needed for M8b file undo) → in memory: ADR-0033
+- **Current state:** M6 added a non-persistent versioned RAM filesystem (ADR-0028). M8 made it copy-on-write with snapshots (ADR-0033). The persistent filesystem is still open (M9).
 - **Recommendation:** a copy-on-write filesystem whose inode version counters double as snapshot generations (in the spirit of ZFS/btrfs snapshots), so undo and speculation validation share one mechanism.
 - **Alternative:** a write-ahead journal with undo records. That is simpler, but undo depth is then bounded by the journal size.
 
@@ -422,3 +883,72 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 - **Repository:** https://github.com/TumanyanH/jako (since 2026-11-29).
 - **Open:** hosted CI. `cargo xtask ci` needs QEMU, OVMF, Limine 12.x, xorriso and cargo-deny on the runner.
 - **Recommendation:** a GitHub Actions workflow on Ubuntu that installs those packages and runs `cargo xtask ci`.
+
+### OPEN-16 — Names and boundaries of the four domains → decided in ADR-0035
+- **Proposal (2026-12-05):** four domains: the system image, configuration overrides, durable data, and ephemeral scratch. Linux paths are projected onto them (ARCHITECTURE §15).
+- **Recommendation:** **`/os`, `/cfg`, `/data`, `/scratch`.** The first proposal used `/sys` and `/var` or `/run`, but those names already mean something else to Linux programs: `/sys` is sysfs, `/var` is persistent state and `/run` is per-boot runtime state. Reusing them would make `ls /sys` show two different things in a Linux shell and in the native shell. None of the four recommended names collides with a Linux path.
+- **Also recommended:**
+  - `/tmp` is scoped per session and inherited by child processes, not scoped per trust domain. Per domain would break `make` (bash and gcc are different apps).
+  - `/var/tmp` lives in `/scratch/boot`, so unlike on Linux it does not survive a reboot. This is a deliberate break: nothing durable belongs in a temp directory.
+- **Alternatives:**
+  - the original names: rejected because of the collisions above;
+  - long names (`/system`, `/config`): clearer, but more typing in a shell, and `/system` looks like Android;
+  - symbolic links on disk instead of a projection: they clutter the native tree and leak the Linux layout into the native view.
+
+### OPEN-17 — The persistent filesystem: own JakoFS vs. an existing one → decided in ADR-0036
+- **Recommendation:** **our own JakoFS**, extending ADR-0033. Its inode versions have to be the same counters that speculation validates and undo restores (OPEN-15). No existing filesystem exposes that, and porting ext4 or btrfs would bring large C-derived code into the kernel.
+  - The scope is deliberately small: a CoW B-tree, extents, a superblock ring, checksums, subvolumes, snapshots and reflinks.
+  - Left out: RAID, compression, deduplication and online resize.
+- **Risk:** a crash-consistent filesystem is the riskiest thing in the platform phase. It is mitigated the way M6 was: the crate is portable, a simulated device injects a crash at every write, and `fsck` runs against a model.
+- **Checksums:** crc32c on metadata and data blocks (it is fast and hardware-assisted). The `/os` image is covered by a signed Merkle root (M12).
+- **Alternatives:**
+  - ext4 with a journal: proven, but has no snapshots, and its versions are not ours;
+  - btrfs compatibility: huge, and it still wouldn't share versions with speculation;
+  - read-only support for ext4 later, to import data: worth having, but not as the system filesystem.
+
+### OPEN-18 — Rolling back an upgrade when the boot loader doesn't count boots → decided in ADR-0037
+- **Problem:** Limine boots whatever `limine.conf` names as default. It has no boot counter on BIOS, so a new kernel that panics early would boot again and again.
+- **Recommendation:** two layers:
+  1. **Userland generations** (most upgrades): the kernel itself picks the `/os` generation, using a try counter in the JakoFS superblock, and falls back without the boot loader's help.
+  2. **Kernel changes:** revert first, confirm later. The new kernel's first act once the ESP is writable is to set the default back to the previous good entry. Only after the health check does it make itself the default.
+     - A panic before that point loops. The Limine menu stays visible with a timeout and always lists the previous generations, so a loop is recoverable by hand.
+     - This window is documented, not hidden. Keeping it short means writing the ESP very early in boot.
+- **Alternatives:**
+  - our own small stage between Limine and the kernel that counts boots: it closes the window, but adds a boot component to maintain;
+  - a boot counter in UEFI variables: UEFI only.
+
+### OPEN-19 — Installer scope and partition layout → decided in ADR-0038
+- **Recommendation:**
+  - **GPT** with a protective MBR: a BIOS boot partition, a FAT32 ESP shared by BIOS and UEFI, and JakoFS;
+  - install to a whole disk or to an existing empty partition;
+  - drivers: virtio-blk and AHCI first, NVMe next;
+  - `limine bios-install` ported to Rust in the installer.
+  - BIOS is the path that must pass the test, and UEFI also has to boot the same disk.
+- **Open sub-question:** do we also support an MBR partition table, for very old BIOS machines that reject GPT disks? Recommendation: not unless a real target machine needs it.
+- **Alternatives:**
+  - BIOS only, with an MBR and no ESP: saves one partition, but makes UEFI a second installer later;
+  - resizing existing partitions for dual boot: risky to other systems' data, and out of scope.
+
+### OPEN-20 — UI stack: where rendering and text live (U1, U3)
+- **Recommendation:**
+  - The compositor stays in user space (as in M8c), with shared-memory surfaces as kernel objects.
+  - Rendering is software rendering with a small 2D library: tiny-skia or our own, depending on whether it builds for `jako-rt`, and its license must be compatible.
+  - Text uses a pure-Rust TrueType rasterizer (fontdue or ab_glyph, both MIT/Apache) and simple shaping first.
+  - SVG icons are rasterized on the host at intake (ARCHITECTURE §16), so the OS needs no SVG renderer until there's a reason.
+- **Alternatives:**
+  - porting a Wayland compositor: needs most of Linux (M9) first, and still needs our undo integration;
+  - GPU acceleration now: no portable driver story, and the framebuffer path is enough for U6.
+
+### OPEN-21 — Design assets: format, licensing and where they are reviewed
+- **Recommendation:** the contract in ARCHITECTURE §16:
+  - code names slots and tokens, never files;
+  - a theme is data (`theme.toml` and its files);
+  - there is a host-side intake (`cargo xtask assets intake`);
+  - a license file is required for every batch;
+  - the format is additive only.
+  - An intake can happen at any milestone, and a design checkpoint is held at each UI milestone.
+- **Open:** the token schema itself (names and scales). Recommendation: draft it in U1 from the first real asset batch, rather than invent it now.
+
+### OPEN-22 — Workspace snapshots: copies or copy-on-write
+- **Now (U4):** a snapshot is a full copy of the workspace's files in `/data/snapshots`.
+- **Recommendation:** keep the user-visible layout, but let JakoFS share unchanged blocks between a workspace and its snapshots (reflinks), once workspaces grow beyond what copying handles quickly. Decide when M12's generation machinery exists, since both need block sharing.

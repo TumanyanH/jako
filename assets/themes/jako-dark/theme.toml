@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The default theme. Tokens and slots: ARCHITECTURE §16, crates/jako-theme.
+name = "Jako Dark"
+
+[color]
+desktop = "#1b2433"
+desktop-2 = "#0e131c"
+bar = "#0b0f16"
+bar-text = "#c9d1dc"
+surface = "#111720"
+text = "#dce3ec"
+accent = "#3d6bd6"
+accent-text = "#ffffff"
+title = "#252e3d"
+title-text = "#a9b4c4"
+border = "#2c3646"
+button = "#2c3646"
+button-text = "#e8edf3"
+field = "#0b0f16"
+field-focus = "#3d6bd6"
+
+[size]
+bar = 28
+pad = 10
+title = 26
+inset = 8
+border = 1
+font-ui = 15
+font-mono = 15
+
+[slots]
+"font/ui" = "../../fonts/noto/NotoSans-Regular.ttf"
+"font/mono" = "../../fonts/noto/NotoSansMono-Regular.ttf"

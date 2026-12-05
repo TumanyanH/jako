@@ -62,6 +62,19 @@ pub fn free(domain: DomainId, phys: u64) -> Result<(), SpecAllocError> {
     free_frames(phys, 1).map_err(|_| SpecAllocError::OutOfMemory)
 }
 
+/// Take a frame from [`alloc`] out of the pool without freeing it: the
+/// domain's charge is released and the frame becomes ordinary kernel
+/// memory (a commit promotes it into a shared cache). A frame the pool did
+/// not hand out is left alone.
+pub fn uncharge(domain: DomainId, phys: u64) {
+    if owner(phys) != Some(OWNER) {
+        return;
+    }
+    if POOL.lock().release(domain, 1).is_ok() {
+        let _ = set_owner(phys, Owner::KERNEL);
+    }
+}
+
 /// Current pool usage.
 pub fn stats() -> QuotaStats {
     POOL.lock().stats()

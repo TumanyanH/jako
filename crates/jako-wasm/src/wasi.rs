@@ -19,9 +19,47 @@ use wasmi::{Caller, Error, Extern, FuncType, Linker, Memory, Val};
 
 /// Import module name for WASI preview 1.
 pub const WASI_MODULE: &str = "wasi_snapshot_preview1";
+/// Import module name for Jako's own calls (M7):
+/// - `input_read() -> i32`: the next scripted key's code (blocks), or -1
+///   when the script is done, or `-errno`;
+/// - `mark(kind: i32, value: i64) -> i32`: kind 0 = the current step is
+///   rendered, with a checksum. 0 or a WASI errno.
+pub const JAKO_MODULE: &str = "jako";
+
+/// Functions of [`JAKO_MODULE`].
+pub(crate) const JAKO_IMPLEMENTED: &[&str] = &["input_read", "mark"];
+
+pub(crate) fn add_jako_to_linker<P: Platform + 'static>(
+    linker: &mut Linker<Host<P>>,
+) -> Result<(), wasmi::errors::LinkerError> {
+    linker.func_wrap(
+        JAKO_MODULE,
+        "input_read",
+        |mut c: Caller<'_, Host<P>>| -> i32 {
+            match c.data_mut().platform.input_read() {
+                Ok(code) => i32::from(code),
+                Err(Errno::NoEnt) => -1,
+                Err(e) => -i32::from(wasi_errno(e)),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        JAKO_MODULE,
+        "mark",
+        |mut c: Caller<'_, Host<P>>, kind: i32, value: i64| -> i32 {
+            let kind = u64::try_from(kind).unwrap_or(u64::MAX);
+            match c.data_mut().platform.mark(kind, value as u64) {
+                Ok(()) => 0,
+                Err(e) => i32::from(wasi_errno(e)),
+            }
+        },
+    )?;
+    Ok(())
+}
 
 // WASI errno values (wasi_snapshot_preview1 `errno`).
 const ESUCCESS: u16 = 0;
+const EAGAIN: u16 = 6;
 const EBADF: u16 = 8;
 const EDQUOT: u16 = 19;
 const EFAULT: u16 = 21;
@@ -40,6 +78,7 @@ const EPERM: u16 = 63;
 const ERANGE: u16 = 68;
 const EROFS: u16 = 69;
 const ENOTCAPABLE: u16 = 76;
+const ELOOP: u16 = 32;
 
 /// Map a Jako errno to the WASI errno a module sees.
 pub fn wasi_errno(e: Errno) -> u16 {
@@ -61,6 +100,8 @@ pub fn wasi_errno(e: Errno) -> u16 {
         Errno::Exist => EEXIST,
         Errno::NotEmpty => ENOTEMPTY,
         Errno::NoSpace => ENOSPC,
+        Errno::Again => EAGAIN,
+        Errno::Loop => ELOOP,
     }
 }
 
@@ -70,12 +111,14 @@ type WasiResult<T> = Result<T, u16>;
 const FT_CHAR: u8 = 2;
 const FT_DIR: u8 = 3;
 const FT_REG: u8 = 4;
+const FT_SYMLINK: u8 = 7;
 
 fn filetype(kind: FileKind) -> u8 {
     match kind {
         FileKind::Regular => FT_REG,
         FileKind::Directory => FT_DIR,
         FileKind::CharDevice => FT_CHAR,
+        FileKind::Symlink => FT_SYMLINK,
     }
 }
 

@@ -14,6 +14,23 @@ pub fn halt_forever() -> ! {
     }
 }
 
+/// Reset the machine (M12: booting a new generation): the PCI reset
+/// control register (0xCF9, every chipset since the ICH era), then the
+/// keyboard controller's reset line; halts if neither worked.
+pub fn reset() -> ! {
+    // SAFETY: 0xCF9 is the reset control register; writing 0x02 then
+    // 0x06 requests a hard reset. 0x64 is the i8042 command port and
+    // 0xFE pulses the CPU reset line. Both only reset the machine, which
+    // is what the caller asked for.
+    let cf9 = unsafe { crate::port::Port8::new(0xCF9) };
+    cf9.write(0x02);
+    cf9.write(0x06);
+    // SAFETY: as above, the i8042 command port.
+    let kbd = unsafe { crate::port::Port8::new(0x64) };
+    kbd.write(0xFE);
+    halt_forever()
+}
+
 /// Enable interrupts and sleep between them forever (the idle loop).
 pub fn idle_forever() -> ! {
     loop {
@@ -88,6 +105,7 @@ pub(crate) enum Msr {
     Star = 0xC000_0081,
     Lstar = 0xC000_0082,
     Fmask = 0xC000_0084,
+    FsBase = 0xC000_0100,
     GsBase = 0xC000_0101,
     KernelGsBase = 0xC000_0102,
     /// `IA32_PRED_CMD` (write-only; only if CPUID reports IBPB).
@@ -216,6 +234,33 @@ pub fn domain_barrier() -> Barriers {
     b
 }
 
+/// A random number from the CPU's `rdrand`, if it has one and it
+/// delivered (it may fail transiently; this retries a few times).
+pub fn rdrand() -> Option<u64> {
+    let (_, _, ecx, _) = cpuid(1, 0);
+    if ecx & (1 << 30) == 0 {
+        return None;
+    }
+    for _ in 0..10 {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: CPUID says `rdrand` exists. It writes only the output
+        // register and CF (captured by `setc`).
+        unsafe {
+            core::arch::asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok, options(nomem, nostack))
+        };
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// `AT_HWCAP` for Linux programs: CPUID leaf 1 EDX, as Linux reports it.
+pub fn hwcap() -> u64 {
+    u64::from(cpuid(1, 0).3)
+}
+
 /// `cpuid` with `leaf` and `subleaf`: (eax, ebx, ecx, edx).
 pub(crate) fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
@@ -235,4 +280,20 @@ pub(crate) fn smt_shift() -> u32 {
         return 0;
     }
     eax & 0x1F
+}
+
+/// The hypervisor's 12-byte signature (CPUID leaf 0x4000_0000), if the
+/// CPU reports one: `KVMKVMKVM\0\0\0` under KVM, `TCGTCGTCGTCG` under
+/// QEMU's emulator.
+pub fn hypervisor() -> Option<[u8; 12]> {
+    let (_, _, ecx, _) = cpuid(1, 0);
+    if ecx & (1 << 31) == 0 {
+        return None;
+    }
+    let (_, b, c, d) = cpuid(0x4000_0000, 0);
+    let mut sig = [0u8; 12];
+    sig[..4].copy_from_slice(&b.to_le_bytes());
+    sig[4..8].copy_from_slice(&c.to_le_bytes());
+    sig[8..].copy_from_slice(&d.to_le_bytes());
+    Some(sig)
 }

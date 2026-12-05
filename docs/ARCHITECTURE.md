@@ -8,7 +8,7 @@ Status: **draft v0.1 (planning)**. Every number in this document is a starting t
 **Goal.** Minimize *perceived interactive latency*, meaning the time from a user-visible trigger (app start, key press, click) to the app's first useful output. Jako does this by doing likely-next work ahead of time, during idle periods, with no observable side effects when it guesses wrong.
 
 **Non-goals for the first release.**
-- A user interface or desktop.
+- A user interface or desktop. *(Since M8c there is a first desktop; the full desktop is planned as the UI track U1–U6 in the ROADMAP.)*
 - Linux binary compatibility *in the first release*. Apps are WASM with a WASI-style interface. Running unmodified native Linux apps **is** a goal, scheduled after M7 (ADR-0020). Those apps get runtime learning and levels A and B, but no static analysis.
 - Neural predictors in the kernel.
 - Speculating effectful operations. That will never be a goal.
@@ -88,12 +88,13 @@ flowchart TB
 
 | Crate | Kind | Portable / host-testable | Notes |
 |---|---|---|---|
-| `jako-kernel` | bin | no | Entry point and wiring: processes, syscalls, the VFS (initramfs plus the `/tmp` tmpfs), and `spec`, the in-kernel learner and speculation engine on the syscall path (ADR-0030). Forbids `unsafe`. |
+| `jako-kernel` | bin | no | Entry point and wiring: processes and syscalls; the VFS (the OS image, the tmpfs with the writable domains, the `/docs` disk, devices) and namespaces (M10); the virtio-blk driver and page cache (ADR-0031); `spec`, the in-kernel learner and speculation engine on the syscall path, levels A and B (ADR-0030, ADR-0031); the scripted keyboard and the M7 session runner; whole-system undo (`undo`, ADR-0032), named pipes, the display service and the desktop session (M8). Forbids `unsafe`. |
 | `jako-hal` | lib | yes | Safe traits: `PageTable`, `FrameAlloc`, `InterruptController`, `Timer`, `CpuLocal`, `UserContext`. |
 | `jako-arch-x86_64` | lib | no | Limine handoff, 4-level paging, GDT/TSS/IDT, LAPIC/IOAPIC, TSC/HPET, context switch, user entry. |
 | `jako-abi` | lib | yes | Syscall numbers, `Errno`, handles, rights. `MIT OR Apache-2.0`. |
 | `jako-core` | lib | yes | Scheduler policy (classes, run queues) and capability handle tables (ADR-0010). |
-| `jako-fs` | lib | yes | Read-only filesystem: ustar reader/writer, inode tree with version counters, capability-scoped lookup (ADR-0014). |
+| `jako-fs` | lib | yes | Read-only filesystem: ustar reader/writer, inode tree with version counters, capability-scoped lookup (ADR-0014); the writable versioned tmpfs (ADR-0028) with copy-on-write snapshots (ADR-0033) and symbolic links; the namespace path walker (`ns`) and overlay directories (`overlay`) of M10 (ADR-0040). |
+| `jako-theme` | lib | yes | Themes (ADR-0039): the theme file, design tokens and asset slots with generated fallbacks, font atlases, a glyph rasterizer, images and a canvas. `MIT OR Apache-2.0`. |
 | `jako-mm` | lib | yes | Memory-management algorithms: frame allocator now; COW refcounts and speculative quota pools later (ADR-0009). |
 | `jako-intent-graph` | lib | yes | Intent-graph types (template nodes, roots, first- and second-order edges) and a bounded, checksummed binary encoding (ADR-0016). |
 | `jako-learner` | lib | yes | Path templating, episodes, counter and Markov predictors with decay and memory caps, the trace fixture format, and prequential evaluation (ADR-0017). |
@@ -102,8 +103,10 @@ flowchart TB
 | `jako-recovery` | lib | yes | Errors, state machines, journals, fallible arenas. |
 | `jako-wasm` | lib | yes | Engine adapter (see DECISIONS: the WASM engine choice). |
 | `jako-intent-api` | lib | yes | App SDK. `MIT OR Apache-2.0`. |
+| `jako-linux` | lib | yes | The Linux personality's portable half (M9a, ADR-0034): syscall effect table, errno, initial stack, fd table, paths, memory map. The kernel half is `jako-kernel::linux`. |
 | `user/jako-rt` | user lib | ring 3 | User-space syscalls, entry point, heap, panic handler. The only user-space `unsafe` code. `MIT OR Apache-2.0` (ADR-0015). |
 | `user/jako-wasmrt` | user bin | ring 3 | `/sbin/wasmrt`: runs WASI modules on `jako-wasm`. |
+| `user/jako-desk` | user bins | ring 3 | The desktop: `/sbin/jwm` (compositor, themed since U1), `/bin/jsh` (shell), `/bin/jnote` (notepad), talking over named pipes (ADR-0032). |
 | `apps/*` | wasm32-wasip1 | — | Example apps (`hello`, `cat`, `spin`), ordinary Rust `std` programs. `MIT OR Apache-2.0`. |
 | `jako-trace-harness` | host bin | Linux only | Records real-app syscall traces (eBPF via `aya`, or unprivileged ptrace) into learner fixtures and evaluates the learner on them (ADR-0005, ADR-0018). Its nightly-only eBPF programs live in `ebpf/`. |
 | `xtask` | host bin | — | Build, ISO, QEMU, and checks. |
@@ -371,7 +374,7 @@ Status labels below: **Risk** means it may not work. **Open** means we haven't d
    - **Apache-2.0-only** crates are *not* compatible with GPL-2.0-only. MIT, BSD, ISC, Zlib, and dual `MIT OR Apache-2.0` crates are fine. MPL-2.0 is compatible unless the file is marked "Incompatible With Secondary Licenses".
    - A `cargo-deny` license policy lands in M0.
 10. **Open – ABI style.** io_uring (Axboe, 2019) shows that a shared-ring, batched ABI greatly cuts syscall overhead, and also that it is a large attack surface. Jako starts with a plain synchronous syscall ABI and may add a batched submission ring later.
-11. **Decided – native binaries (ADR-0020).** Unmodified Linux x86_64 apps through a Linux ABI personality, starting after M7 (ROADMAP M9). They get runtime learning and levels A and B only. **Risk:** the scope is large. Asterinas needed years to cover about 200 syscalls.
+11. **Decided – native binaries (ADR-0020).** Unmodified Linux x86_64 apps through a Linux ABI personality, starting after M7 (ROADMAP M9). They get runtime learning and levels A and B only. **Risk:** the scope is large. Asterinas needed years to cover about 200 syscalls. M9a (static binaries, ADR-0034) is built: an unbranded static ELF runs as a Linux process, and busybox runs unmodified.
 12. **Open – the ring-0 WASM option** (see §2).
 13. **Open – multi-user trust domains**, i.e. how the label component is assigned (per app vs. per window or document). This matters once a UI exists.
 
@@ -385,12 +388,102 @@ Whole-system undo (ROADMAP M8) works only if **every** piece of state can be che
 
 The same mechanism serves speculation: a branch is a checkpoint that may be adopted (§5, level C), and undo restores a checkpoint that was already committed.
 
+**Built in M8 (ADR-0032, ADR-0033):**
+- Checkpointed: user address spaces (COW), registers (a thread blocked in a syscall is saved just before it and re-executes it), handle tables, the tmpfs (COW), and named pipes.
+- External, reported or redrawn: the console (serial output is listed as not undone), the clock, the RNG (re-seeded), the display (the compositor redraws it), the document disk (read-only), and the input queue.
+- Speculative state is discarded on restore, the way a cache would be.
+- The learner keeps what it learned. Its model is derived from what the user did, undone steps included, and it is not machine state an app can observe.
+
 ## 13. Not blocking a future UI
 
-- Input events are first-class **triggers**, so a future compositor or shell only has to deliver input through the kernel's input queue, with event classes.
+- Input events are first-class **triggers**, so a future compositor or shell only has to deliver input through the kernel's input queue, with event classes. M8c added a first compositor and shell (`user/jako-desk`). They get input through a pipe the kernel writes key events into, and draw through the display handle.
 - The `Interactive` scheduling class and interactive boost already exist.
 - Display output is effectful (§7), so it is never speculated. Pre-rendering into a private, domain-local buffer is allowed: it counts as `Effectful{Buffer}` and is committed only via level C.
 - Trust-domain labels have room for per-window or per-document granularity.
+
+## 15. Storage and namespaces: the four domains (planned, M10–M12; ADR-0035, ADR-0036)
+
+### 15.1 Why
+The classic Unix layout grew from 1970s disks and conventions: `/etc`, `/var`, `/usr/local`, `/opt`, `/srv`, `/run` and `/tmp`. It mixes the OS, configuration, user data and disposable state. That makes upgrades, rollback, backups and cleanup guesswork. Jako sorts every file into one of four domains, by **who owns it and how long it lives**, not by tradition. Linux programs still see the classic tree, as a projection (§15.3).
+
+### 15.2 The domains (native view)
+
+| Domain | Holds | Lifetime | Snapshots and rollback | Written by |
+|---|---|---|---|---|
+| `/os` | The OS image: kernel modules, programs, libraries, defaults (`/os/defaults/...`), themes (`/os/share/themes`) | One generation (`/os/<gen>`, read-only, Merkle-verified) | Whole generations, at boot (M12) | Only the updater |
+| `/cfg` | Overrides on top of the defaults: `/cfg/system/...` and `/cfg/users/<user>/...` | Durable | Every change is a version: diff against the defaults, roll back to any version, snapshotted with each upgrade | Settings, admins, and Linux writes to `/etc` (copy-up) |
+| `/data` | User files and workspaces (`/data/users/<user>/...`), app state (`/data/apps/<app>/...`), durable OS state (`/data/system/...`), locally installed tools (`/data/local`) | Durable | Per subvolume, by the user. An OS rollback restores only `/data/system` | Users and apps |
+| `/scratch` | Temporary files, caches, runtime state | Has a lifespan: `boot`, `session/<id>`, `cache/<app>` (droppable) | Never backed up. Undo covers it, as it covers the tmpfs today | Anyone with a scope |
+
+Rules:
+- **Nothing outside `/os` is needed to boot.** Deleting `/cfg` resets the configuration to the defaults. Deleting `/scratch` loses nothing durable.
+- **Configuration is plain files.** "Declarative" means the effective configuration is always *defaults + overrides*, and `cfg diff` shows exactly what the user changed. No new configuration language.
+- **Uninstalling an app** removes `/data/apps/<app>`, `/cfg/*/apps/<app>` and `/scratch/cache/<app>`, and nothing else is left behind.
+
+### 15.3 The Linux view (projection)
+A Linux process gets a namespace whose names map onto the same objects:
+
+| Linux path | Source |
+|---|---|
+| `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` | `/os/<gen>/linux/usr` (usr-merged, read-only) |
+| `/etc` | overlay: `/os/defaults/etc` under `/cfg/system/etc`. A write copies up into `/cfg` |
+| `/home/<user>`, `/root` | `/data/users/<user>` |
+| `/usr/local`, `/opt`, `/srv` | `/data/local`, `/data/opt`, `/data/srv` |
+| `/var/lib`, `/var/log`, `/var/spool`, `/var/mail` | `/data/system/var/...` |
+| `/var/cache` | `/scratch/cache/system` |
+| `/tmp` | `/scratch/session/<id>/tmp` |
+| `/var/tmp` | `/scratch/boot/vartmp` (Linux expects it to survive a reboot; Jako honestly does not, see OPEN-16) |
+| `/run`, `/var/run` | `/scratch/boot/run` |
+| `/proc`, `/sys`, `/dev` | synthetic, generated by the kernel |
+| `/mnt`, `/media` | `/scratch/boot/mnt` (mount points are runtime state) |
+
+The projection is resolved by the namespace layer, not by symbolic links on disk, so the native tree stays clean. A developer in a Linux shell sees a normal Linux system, and the native file manager shows only the four domains.
+
+### 15.4 Namespaces are capabilities
+- A namespace is a table of `name → directory handle (with rights)`. It is a kernel object, inherited like handles, and it can only be narrowed. There is no ambient root.
+- A **container or sandbox** is just a narrower namespace: a project directory, a private `/scratch` scope, and a read-only `/os`. Nothing new is needed in the kernel.
+- Trust domains (§8) and namespaces are separate. A domain decides who may speculate with whom. A namespace decides what can be named.
+
+### 15.5 JakoFS (M11)
+The ADR-0033 tmpfs, made persistent:
+- a CoW B-tree with extents, dynamic inodes, a superblock ring and transaction generations;
+- a checksum on every block;
+- subvolumes and O(1) snapshots;
+- reflinks;
+- a key id reserved per extent, for later encryption.
+
+Through the Linux personality, it behaves like a Linux filesystem: owners and modes, timestamps in nanoseconds, hard and symbolic links, atomic renames, sparse files, xattrs, locks, `fsync`, shared `mmap` (the full list is in ADR-0036). What is compatible is the semantics, not the on-disk format. Data moves to and from Linux through FAT32 and ext4, which Jako also reads.
+
+Inode versions are the same counters speculation validates (§6), and snapshot generations are what undo and rollback restore (§14). One mechanism serves speculation, undo, snapshots and upgrades.
+
+### 15.6 Three time scales of going back
+
+| Scale | Mechanism | Scope |
+|---|---|---|
+| Seconds | Undo steps (M8): a COW checkpoint of the whole machine | Everything in RAM, including `/scratch` and open transactions |
+| Hours to days | JakoFS snapshots (M11) | A subvolume: a workspace, `/cfg`, ... |
+| OS versions | Generations (M12) | `/os`, with the matching `/cfg` and `/data/system` snapshot |
+
+## 16. UI and the design-asset contract (planned, UI track U1–U6)
+Design assets (icons, themes, wallpapers, fonts, cursors, sounds, component styles, mockups) may arrive **at any milestone**. They must never force an architecture change. The contract:
+
+1. **Code names slots and tokens, never files.**
+   - Tokens are colors, type scale, spacing, radii, elevation and motion durations.
+   - Slots are named assets: `icon/app/<id>`, `icon/action/<name>`, `icon/mime/<type>`, `icon/status/<name>`, `wallpaper/default`, `cursor/<name>`, `font/ui`, `font/mono`, ...
+   - Every slot has a generated fallback, so a missing asset never breaks a build or a test.
+2. **Themes are data.**
+   - A theme is a directory: `theme.toml` (the tokens and the slot map) plus its files.
+   - It lives in the repository as `assets/themes/<name>/` and is installed at `/os/share/themes/<name>`. User overrides go in `/cfg/users/<user>/theme`.
+   - The compositor and the toolkit read the theme at runtime, so restyling never touches the kernel or app code.
+3. **Intake** (`cargo xtask assets intake <dir>`). A batch dropped into `assets/incoming/<date>-<name>/` is:
+   - inventoried;
+   - mapped to slots and tokens (a proposed `theme.toml` diff to review);
+   - converted on the host (SVG rasterized at the sizes each slot needs, fonts subset), so the OS doesn't need an SVG renderer early on;
+   - checked for a license that allows redistribution (`spdx-check` is extended to `assets/`).
+
+   The intake ends with a report of the slots still missing. Mockups go to `assets/mockups/` as references for the UI work and are not shipped.
+4. **Additive only.** A new batch can add tokens and slots, and replace assets. Removing a slot needs an ADR. Each UI milestone has a design checkpoint that reviews the current theme against its slots, but an intake can happen at any time and blocks nothing.
+5. **Tests stay theme-independent.** Pixel tests (M8c) capture their references at runtime, and U1 renders the same UI under two themes.
 
 ## References
 

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# No tokens and no assets: everything renders from the defaults and the
+# generated fallbacks (ROADMAP U1). Keep it empty.
+name = "Fallback"

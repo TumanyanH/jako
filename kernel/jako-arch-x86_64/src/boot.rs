@@ -9,7 +9,7 @@ use limine::firmware_type::FirmwareType;
 use limine::request::{
     BootloaderInfoRequest, ExecutableCmdlineRequest, FirmwareTypeRequest, HhdmRequest,
     MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker,
-    StackSizeRequest,
+    RsdpRequest, StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -58,6 +58,11 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP: MpRequest = MpRequest::new();
+
+/// The ACPI root pointer (U2: the MADT for the I/O APIC).
+#[used]
+#[unsafe(link_section = ".requests")]
+static RSDP: RsdpRequest = RsdpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -142,6 +147,7 @@ pub fn init() -> BootInfo {
         ));
     }
     crate::syscall::init();
+    crate::fpu::init_cpu();
     crate::task::init();
 
     if let Err(e) = crate::apic::init() {
@@ -149,6 +155,7 @@ pub fn init() -> BootInfo {
     }
     crate::timer::init();
     crate::smp::bsp_online();
+    crate::fb::init();
 
     let firmware = match FIRMWARE_TYPE.get_response().map(|r| r.firmware_type()) {
         Some(FirmwareType::X86_BIOS) => Firmware::Bios,
@@ -202,6 +209,14 @@ pub(crate) fn mp_cpus() -> Option<&'static [&'static limine::mp::Cpu]> {
 /// The bootstrap CPU's APIC id, if Limine answered the MP request.
 pub(crate) fn mp_bsp_lapic_id() -> Option<u32> {
     MP.get_response().map(|r| r.bsp_lapic_id())
+}
+
+/// The physical address of the ACPI RSDP (base revision 3 gives a
+/// physical address), if the firmware has ACPI.
+pub fn rsdp() -> Option<u64> {
+    RSDP.get_response()
+        .map(|r| r.address() as u64)
+        .filter(|&a| a != 0)
 }
 
 /// The kernel command line, or `""` if there is none or it is not UTF-8.

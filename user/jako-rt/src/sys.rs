@@ -30,6 +30,30 @@ unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     ret
 }
 
+/// Raw system call with five arguments.
+///
+/// # Safety
+/// As for [`syscall4`].
+unsafe fn syscall5(nr: u64, a: [u64; 5]) -> u64 {
+    let ret: u64;
+    // SAFETY: as in `syscall4`; the fifth argument goes in r8.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => ret,
+            in("rdi") a[0],
+            in("rsi") a[1],
+            in("rdx") a[2],
+            in("r10") a[3],
+            in("r8") a[4],
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
 fn call(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, Errno> {
     // SAFETY: every wrapper below passes only pointers derived from live
     // Rust references with matching lengths, or no pointers at all.
@@ -107,6 +131,16 @@ pub fn spec_counters() -> Result<[u64; 4], Errno> {
         *v = u64::from_le_bytes(*b);
     }
     Ok(c)
+}
+
+/// The next scripted key's code (blocks); `NoEnt` at the end of the script.
+pub fn input_read() -> Result<u16, Errno> {
+    call(sys::INPUT_READ, 0, 0, 0, 0).map(|c| c as u16)
+}
+
+/// Mark the current step as rendered, with a checksum of what was rendered.
+pub fn mark(kind: u64, value: u64) -> Result<(), Errno> {
+    call(sys::MARK, kind, value, 0, 0).map(|_| ())
 }
 
 /// Block for at least `ns` nanoseconds.
@@ -197,4 +231,106 @@ pub fn map_anon(len: u64) -> Result<u64, Errno> {
 /// Copy the argument string into `buf`; returns its full length.
 pub fn args(buf: &mut [u8]) -> Result<usize, Errno> {
     call(sys::ARGS, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0).map(|n| n as usize)
+}
+
+/// Open (or create) the named pipe `name` (M8). The handle reads and
+/// writes; `read` blocks until data is there, `write` is all-or-nothing
+/// (`Again` when the message does not fit).
+pub fn pipe_open(name: &str) -> Result<Handle, Errno> {
+    call(
+        sys::PIPE_OPEN,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        0,
+        0,
+    )
+    .map(|h| Handle(h as u32))
+}
+
+/// The screen size `(width, height)` through display handle `h` (M8c).
+pub fn display_info(h: Handle) -> Result<(u32, u32), Errno> {
+    call(sys::DISPLAY, u64::from(h.0), jako_abi::display::INFO, 0, 0)
+        .map(|v| ((v >> 32) as u32, v as u32))
+}
+
+/// Copy `pixels` to the screen rectangle `rect` (see
+/// `jako_abi::display::rect`): `pixels` holds the rectangle's rows,
+/// `stride` pixels apart (at least its width), or one row repeated if
+/// `stride` is 0.
+pub fn display_present(h: Handle, pixels: &[u32], stride: u32, rect: u64) -> Result<(), Errno> {
+    let (_, _, w, hh) = jako_abi::display::unrect(rect);
+    let (w, rows) = (usize::from(w), usize::from(hh));
+    let need = match (stride, rows) {
+        (_, 0) => 0,
+        (0, _) => w,
+        (s, r) => (r - 1) * s as usize + w,
+    };
+    if need > pixels.len() || (stride != 0 && (stride as usize) < w) {
+        return Err(Errno::Inval);
+    }
+    // SAFETY: the kernel reads `rows` rows of `w` pixels, `stride` apart,
+    // from `pixels`; `need <= pixels.len()` was checked above.
+    Errno::result(unsafe {
+        syscall5(
+            sys::DISPLAY,
+            [
+                u64::from(h.0),
+                jako_abi::display::PRESENT,
+                pixels.as_ptr() as u64,
+                u64::from(stride),
+                rect,
+            ],
+        )
+    })
+    .map(|_| ())
+}
+
+/// Declare a screen rectangle volatile (a clock): screen comparisons skip it.
+pub fn display_volatile(h: Handle, rect: u64) -> Result<(), Errno> {
+    call(
+        sys::DISPLAY,
+        u64::from(h.0),
+        jako_abi::display::VOLATILE,
+        rect,
+        0,
+    )
+    .map(|_| ())
+}
+
+/// What the configuration layer changes in `/etc`, through namespace root
+/// `root`; returns the full length (M10). See `jako_abi::sys::CFG_DIFF`.
+pub fn cfg_diff(root: Handle, buf: &mut [u8]) -> Result<usize, Errno> {
+    call(
+        sys::CFG_DIFF,
+        u64::from(root.0),
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+    )
+    .map(|n| n as usize)
+}
+
+/// Start desktop app `app` in a new window; returns the window number
+/// (U4, compositor only). See `jako_abi::sys::LAUNCH`.
+pub fn launch(display: Handle, app: &str) -> Result<u8, Errno> {
+    call(
+        sys::LAUNCH,
+        u64::from(display.0),
+        app.as_ptr() as u64,
+        app.len() as u64,
+        0,
+    )
+    .map(|n| n as u8)
+}
+
+/// The undo status line into `buf`; returns its full length (M8).
+pub fn undo_status(h: Handle, buf: &mut [u8]) -> Result<usize, Errno> {
+    call(
+        sys::UNDO_STATUS,
+        u64::from(h.0),
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+    )
+    .map(|n| n as usize)
 }

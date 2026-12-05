@@ -11,13 +11,27 @@ use jako_arch_x86_64 as arch;
 
 #[macro_use]
 mod console;
+mod blk;
+mod bootdisk;
+mod data;
+mod demo;
+mod desktop;
+mod display;
+mod docs;
+mod input;
+mod linux;
+mod namespace;
+mod pipe;
 // Until M3 boots a first user program, only the boot tests spawn processes.
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod proc;
+mod rng;
 mod spec;
 mod syscall;
 #[cfg(feature = "test-boot")]
 mod tests;
+mod undo;
+mod upgrade;
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod user;
 mod vfs;
@@ -61,6 +75,86 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         Ok(nodes) => println!("jako: initramfs mounted ({nodes} inodes)"),
         Err(e) => println!("jako: no initramfs: {e:?}"),
     }
+    match blk::init(blk::Model::from_cmdline(arch::boot::cmdline())) {
+        Ok(infos) => {
+            for (disk, info) in infos.iter().enumerate() {
+                match info.model {
+                    Some(m) => println!(
+                        "jako: virtio-blk disk {disk}: {} KiB, slow-media model {} MB/s, {} us",
+                        info.bytes >> 10,
+                        m.bytes_per_s / 1_000_000,
+                        m.latency_ns / 1_000
+                    ),
+                    None => println!("jako: virtio-blk disk {disk}: {} KiB", info.bytes >> 10),
+                }
+                // A disk's role comes from what is on it. A GPT with an
+                // EFI system partition is the boot disk (M12): its ESP
+                // holds the generations, its JakoFS partition (formatted
+                // when blank: the type says it is ours) is `/cfg` and
+                // `/data`. A JakoFS superblock is a data disk (M11);
+                // anything else is the document image.
+                if let Some(layout) = bootdisk::probe(disk) {
+                    match bootdisk::attach(disk, &layout) {
+                        Ok(r) => println!("jako: boot disk {disk}: {r}"),
+                        Err(e) => println!("jako: boot disk {disk}: ESP not readable: {e:?}"),
+                    }
+                    if let Some(p) = &layout.data {
+                        let region = data::Region {
+                            disk,
+                            base: p.first * jako_disk::SECTOR as u64,
+                            bytes: p.sectors() * jako_disk::SECTOR as u64,
+                        };
+                        match data::attach(region) {
+                            Ok(r) => println!("jako: data partition: {r}"),
+                            Err(e) => println!("jako: data partition not mounted: {e:?}"),
+                        }
+                    }
+                    continue;
+                }
+                let Some(whole) = data::Region::whole(disk) else {
+                    continue;
+                };
+                if data::is_jakofs(whole) || (data::format_requested() && data::is_blank(whole)) {
+                    match data::attach(whole) {
+                        Ok(r) => println!("jako: data disk {disk}: {r}"),
+                        Err(e) => println!("jako: data disk {disk} not mounted: {e:?}"),
+                    }
+                    continue;
+                }
+                // An update bundle (M12): a tar whose first entry says so.
+                if upgrade::probe_bundle(disk) {
+                    println!("jako: update bundle on disk {disk}");
+                    continue;
+                }
+                match docs::mount(disk) {
+                    Ok(n) => println!("jako: /docs mounted from disk {disk} ({n} inodes)"),
+                    Err(e) => println!("jako: /docs not mounted: {e:?}"),
+                }
+            }
+        }
+        Err(blk::BlkError::NoDevice) => {}
+        Err(e) => println!("jako: virtio-blk: {e:?}"),
+    }
+    // Finish or roll back an upgrade (M12); may reboot.
+    if let Some(line) = upgrade::on_boot() {
+        println!("jako: upgrade: {line}");
+    }
+    match input::init_ps2() {
+        Ok(()) => println!("jako: PS/2 keyboard and mouse on interrupts"),
+        Err(e) => println!("jako: PS/2 polled ({e})"),
+    }
+    let (w, h, real) = display::init();
+    println!(
+        "jako: display {w}x{h}{}",
+        if real {
+            ""
+        } else {
+            " (in memory: no framebuffer)"
+        }
+    );
+    if let Some(mib) = undo_budget(arch::boot::cmdline()) {
+        undo::set_budget(mib << 20);
+    }
     let spec_on = spec_enabled(arch::boot::cmdline());
     let budget = spec_budget(arch::boot::cmdline());
     if let Err(e) = spec::init(spec_on, budget) {
@@ -89,6 +183,27 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         arch::timer::start_periodic(TICK_HZ);
         arch::cpu::enable_interrupts();
         println!("jako: scheduler running at {TICK_HZ} Hz");
+        data::start();
+        // A trial boot decides (M12), then a pending bundle is staged.
+        upgrade::check_trial();
+        match upgrade::stage() {
+            Ok(true) => upgrade::reboot(),
+            Ok(false) => {}
+            Err(e) => println!("jako: upgrade: not staged: {e}"),
+        }
+        if has_flag(arch::boot::cmdline(), "jako.desktop") {
+            run_desktop();
+        }
+        if let Some(name) = cmdline_value(arch::boot::cmdline(), "jako.demo=") {
+            let limit =
+                cmdline_value(arch::boot::cmdline(), "jako.sessions=").and_then(|v| v.parse().ok());
+            let ok = demo::run(name, limit);
+            arch::qemu::exit(if ok {
+                arch::qemu::ExitCode::Success
+            } else {
+                arch::qemu::ExitCode::Failure
+            });
+        }
         let (cmd, reason) = run_first_program();
         print_spec_stats();
         if cmd.exit {
@@ -134,6 +249,49 @@ fn print_spec_stats() {
     );
 }
 
+/// Whether the bare option `flag` appears before `--`.
+#[cfg(not(feature = "test-boot"))]
+fn has_flag(line: &str, flag: &str) -> bool {
+    line.split_whitespace()
+        .take_while(|w| *w != "--")
+        .any(|w| w == flag)
+}
+
+/// The undo memory budget in MiB: `undo_budget=N` before `--`.
+fn undo_budget(line: &str) -> Option<u64> {
+    line.split_whitespace()
+        .take_while(|w| *w != "--")
+        .find_map(|w| w.strip_prefix("undo_budget=")?.parse().ok())
+}
+
+/// `jako.desktop`: the compositor and its clients (M8c). Every key is an
+/// undo step; F12 goes back one. Runs until QEMU is closed.
+#[cfg(not(feature = "test-boot"))]
+fn run_desktop() -> ! {
+    let theme = arch::boot::cmdline()
+        .split_whitespace()
+        .take_while(|w| *w != "--")
+        .find_map(|w| w.strip_prefix("theme="));
+    match desktop::start_with(theme) {
+        Ok(_) => println!(
+            "jako: desktop running (Tab: next window, F12: undo one step, budget {} MiB)",
+            undo::budget() >> 20
+        ),
+        Err(e) => println!("jako: desktop failed to start: {e:?}"),
+    }
+    loop {
+        proc::sleep_ticks(u64::from(TICK_HZ) * 3600);
+    }
+}
+
+/// The value of option `key` (`key` ends with `=`) before `--`.
+#[cfg(not(feature = "test-boot"))]
+fn cmdline_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_whitespace()
+        .take_while(|w| *w != "--")
+        .find_map(|w| w.strip_prefix(key))
+}
+
 /// The governor budget per period: `spec_budget=N` before `--` (default
 /// 1000).
 fn spec_budget(line: &str) -> u32 {
@@ -151,7 +309,8 @@ const DEFAULT_PROGRAM: &str = "/bin/hello.wasm";
 /// `[jako.exit] [spec=on|off] [spec_budget=N] [--] [PROGRAM ARGS...]`.
 ///
 /// - `PROGRAM` is a path in the initramfs. A `.wasm` module runs under
-///   `/sbin/wasmrt`; anything else is loaded as a native ELF.
+///   `/sbin/wasmrt`; a branded ELF runs as a native Jako program, and any
+///   other static ELF under the Linux personality (ADR-0034).
 /// - `jako.exit` powers QEMU off when the program ends, with a success
 ///   status only if it exited with 0 (for scripts; `cargo xtask run --exit`).
 #[cfg(not(feature = "test-boot"))]
@@ -170,7 +329,13 @@ fn parse_cmdline(line: &str) -> Cmdline<'_> {
         match word {
             "jako.exit" => exit = true,
             "spec=on" | "spec=off" => {}
-            w if w.starts_with("spec_budget=") => {}
+            "jako.desktop" => {}
+            w if w.starts_with("spec_budget=")
+                || w.starts_with("undo_budget=")
+                || w.starts_with("theme=")
+                || w.starts_with("blk_model=")
+                || w.starts_with("jako.demo=")
+                || w.starts_with("jako.sessions=") => {}
             "--" => {
                 rest = tail.trim_start();
                 break;
@@ -208,12 +373,12 @@ fn run_first_program() -> (Cmdline<'static>, Option<proc::ExitReason>) {
         (cmd.program, alloc::string::String::from(cmd.args))
     };
     println!("jako: running {} {}", image_path, args);
-    let Some(image) = vfs::read_file(image_path) else {
-        println!("jako: no {image_path} in the initramfs");
-        return (cmd, None);
-    };
-    let id = match proc::spawn_elf(image, &args, jako_core::sched::Class::Normal) {
+    let id = match proc::spawn_program(image_path, &args, jako_core::sched::Class::Normal) {
         Ok(id) => id,
+        Err(proc::SpawnError::NotFound) => {
+            println!("jako: no {image_path} in the initramfs");
+            return (cmd, None);
+        }
         Err(e) => {
             println!("jako: starting {image_path} failed: {e:?}");
             return (cmd, None);

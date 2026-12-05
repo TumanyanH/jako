@@ -16,7 +16,6 @@ use crate::spec;
 use crate::vfs::{self, Node};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use jako_abi::{ClockId, DirEntryHeader, Errno, FileKind, Handle, Rights, Stat, open_flags, sys};
 use jako_core::cap::CapError;
 use jako_fs::MAX_PATH;
@@ -114,6 +113,23 @@ pub fn dispatch(number: u64, a: [u64; 6]) -> Result<u64, Errno> {
         sys::ARGS => args(a[0], a[1]),
         sys::UNLINK => unlink(a[0], a[1], a[2]),
         sys::SPEC_COUNTERS => spec_counters(a[0]),
+        sys::INPUT_READ => crate::input::read().map(u64::from),
+        sys::MARK => match a[0] {
+            0 => {
+                crate::input::mark(a[1]);
+                Ok(0)
+            }
+            1 => {
+                crate::desktop::mark(a[1]);
+                Ok(0)
+            }
+            _ => Err(Errno::Inval),
+        },
+        sys::PIPE_OPEN => pipe_open(a[0], a[1]),
+        sys::DISPLAY => display(a[0], a[1], a[2], a[3], a[4]),
+        sys::UNDO_STATUS => undo_status(a[0], a[1], a[2]),
+        sys::CFG_DIFF => cfg_diff(a[0], a[1], a[2]),
+        sys::LAUNCH => launch(a[0], a[1], a[2]),
         _ => Err(Errno::NoSys),
     }
 }
@@ -123,10 +139,14 @@ fn write(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
     match object(h, Rights::WRITE)? {
         KernelObject::Console => {
             let data = copy_in(ptr, len(n, MAX_IO)?)?;
-            arch::serial::write_bytes(&data);
-            proc::capture_output(&data);
+            console_out(&data);
             Ok(data.len() as u64)
         }
+        KernelObject::Pipe(id) => {
+            let data = copy_in(ptr, len(n, crate::pipe::CAPACITY)?)?;
+            Ok(crate::pipe::write(id, &data)? as u64)
+        }
+        KernelObject::Display => Err(Errno::Inval),
         KernelObject::File { node, offset } => {
             let data = copy_in(ptr, len(n, MAX_IO)?)?;
             let done = vfs::write(node, offset, &data)?;
@@ -134,13 +154,40 @@ fn write(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
             Ok(done as u64)
         }
         KernelObject::Dir(_) => Err(Errno::IsDir),
+        // Linux-only objects (M9d) are never in a native handle table.
+        KernelObject::Pty { .. } | KernelObject::EventFd(_) | KernelObject::Epoll(_) => {
+            Err(Errno::Inval)
+        }
+    }
+}
+
+/// Write `data` to the console for the current process: serial, the
+/// process's capture buffer, and undo's list of effects.
+pub fn console_out(data: &[u8]) {
+    arch::serial::write_bytes(data);
+    proc::capture_output(data);
+    // The bytes left the machine: undo can't take them back.
+    if let Some(pid) = proc::with_current(|p| p.pid) {
+        crate::undo::record_effect(crate::undo::EffectKind::Console, pid, data.len() as u64);
     }
 }
 
 fn read(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
     let raw = handle(h)?;
-    let KernelObject::File { node, offset } = object(h, Rights::READ)? else {
-        return Err(Errno::IsDir);
+    let (node, offset) = match object(h, Rights::READ)? {
+        KernelObject::File { node, offset } => (node, offset),
+        KernelObject::Pipe(id) => {
+            let mut buf = vec![0u8; len(n, MAX_IO)?];
+            let got = crate::pipe::read(id, &mut buf)?;
+            copy_out(ptr, buf.get(..got).unwrap_or(&[]))?;
+            return Ok(got as u64);
+        }
+        KernelObject::Dir(_) => return Err(Errno::IsDir),
+        KernelObject::Console
+        | KernelObject::Display
+        | KernelObject::Pty { .. }
+        | KernelObject::EventFd(_)
+        | KernelObject::Epoll(_) => return Err(Errno::Inval),
     };
     let mut buf = vec![0u8; len(n, MAX_IO)?];
     let got = vfs::read(node, offset, &mut buf)?;
@@ -202,13 +249,22 @@ fn close(h: u64) -> Result<u64, Errno> {
 
 fn stat_of(object: &KernelObject) -> Result<Stat, Errno> {
     match object {
-        KernelObject::Console => Ok(Stat {
+        KernelObject::Console | KernelObject::Display => Ok(Stat {
             kind: FileKind::CharDevice,
             ino: 0,
             size: 0,
             version: 1,
         }),
+        KernelObject::Pipe(id) => Ok(Stat {
+            kind: FileKind::CharDevice,
+            ino: u64::from(id.0),
+            size: crate::pipe::len(*id)? as u64,
+            version: 1,
+        }),
         KernelObject::Dir(node) | KernelObject::File { node, .. } => vfs::stat(*node, &mut ()),
+        KernelObject::Pty { .. } | KernelObject::EventFd(_) | KernelObject::Epoll(_) => {
+            Err(Errno::Inval)
+        }
     }
 }
 
@@ -315,17 +371,6 @@ fn clock(id: u64) -> Result<u64, Errno> {
     }
 }
 
-/// Kernel PRNG: splitmix64 over a counter mixed with the TSC.
-/// NOT cryptographically secure (no hardware entropy source yet).
-static RNG: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-
-fn next_random() -> u64 {
-    let mut z = RNG.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed) ^ arch::cpu::rdtsc();
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
 fn random(ptr: u64, n: u64) -> Result<u64, Errno> {
     let n = usize::try_from(n).map_err(|_| Errno::Inval)?;
     if n > MAX_RANDOM {
@@ -333,7 +378,7 @@ fn random(ptr: u64, n: u64) -> Result<u64, Errno> {
     }
     let mut buf = vec![0u8; n];
     for chunk in buf.chunks_mut(8) {
-        let r = next_random().to_le_bytes();
+        let r = crate::rng::next().to_le_bytes();
         chunk.copy_from_slice(r.get(..chunk.len()).unwrap_or(&[]));
     }
     copy_out(ptr, &buf)?;
@@ -367,4 +412,72 @@ fn args(ptr: u64, n: u64) -> Result<u64, Errno> {
     let n = len(n, args.len())?;
     copy_out(ptr, args.as_bytes().get(..n).unwrap_or(&[]))?;
     Ok(args.len() as u64)
+}
+
+fn pipe_open(name_ptr: u64, name_len: u64) -> Result<u64, Errno> {
+    let n = usize::try_from(name_len).map_err(|_| Errno::Inval)?;
+    if n > crate::pipe::MAX_NAME {
+        return Err(Errno::NameTooLong);
+    }
+    let name = alloc::string::String::from_utf8(copy_in(name_ptr, n)?).map_err(|_| Errno::Inval)?;
+    let id = crate::pipe::open(&name)?;
+    let h = proc::with_current(|p| {
+        p.handles
+            .insert(KernelObject::Pipe(id), Rights::READ.with(Rights::WRITE))
+            .map_err(cap_err)
+    })
+    .ok_or(Errno::Inval)??;
+    Ok(u64::from(h.0))
+}
+
+fn display(h: u64, op: u64, a: u64, b: u64, c: u64) -> Result<u64, Errno> {
+    let KernelObject::Display = object(h, Rights::WRITE)? else {
+        return Err(Errno::Inval);
+    };
+    match op {
+        jako_abi::display::INFO => {
+            let (w, h) = crate::display::size().ok_or(Errno::NoEnt)?;
+            Ok(u64::from(w) << 32 | u64::from(h))
+        }
+        jako_abi::display::PRESENT => crate::display::present(&space()?, a, b, c).map(|()| 0),
+        jako_abi::display::VOLATILE => crate::display::set_volatile(a).map(|()| 0),
+        _ => Err(Errno::Inval),
+    }
+}
+
+/// `cfg diff` (M10): the caller must hold a namespace root.
+fn cfg_diff(h: u64, out: u64, out_len: u64) -> Result<u64, Errno> {
+    let KernelObject::Dir(node) = object(h, Rights::READ)? else {
+        return Err(Errno::NotDir);
+    };
+    if !node.is_ns_root() {
+        return Err(Errno::Perm);
+    }
+    let text = crate::vfs::cfg_diff_text()?;
+    let n = len(out_len, text.len())?;
+    copy_out(out, text.as_bytes().get(..n).unwrap_or(&[]))?;
+    Ok(text.len() as u64)
+}
+
+fn launch(h: u64, app: u64, app_len: u64) -> Result<u64, Errno> {
+    let KernelObject::Display = object(h, Rights::WRITE)? else {
+        return Err(Errno::Inval);
+    };
+    let name = copy_in(app, len(app_len, 64)?)?;
+    let name = core::str::from_utf8(&name).map_err(|_| Errno::Inval)?;
+    crate::desktop::launch(name).map(u64::from)
+}
+
+fn undo_status(h: u64, out: u64, out_len: u64) -> Result<u64, Errno> {
+    let KernelObject::Display = object(h, Rights::WRITE)? else {
+        return Err(Errno::Inval);
+    };
+    let text = alloc::format!(
+        "{}{}",
+        crate::upgrade::status_text(),
+        crate::undo::status_text()
+    );
+    let n = len(out_len, text.len())?;
+    copy_out(out, text.as_bytes().get(..n).unwrap_or(&[]))?;
+    Ok(text.len() as u64)
 }

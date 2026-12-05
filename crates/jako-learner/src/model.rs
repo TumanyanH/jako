@@ -31,6 +31,44 @@ fn pair_key(prev: u32, cur: u32) -> u64 {
     (u64::from(prev) << 32) | u64::from(cur)
 }
 
+/// Key of a cross-trigger row: the last operation before a trigger, and
+/// the trigger's kind (its code is left out: the row is consulted before
+/// the trigger arrives, when its code is not known yet).
+fn cross_key(last: u32, t: Trigger) -> u64 {
+    (u64::from(last) << 8) | u64::from(t.to_parts().0)
+}
+
+/// Fill `out` from `row`, highest weight first, skipping nodes already in
+/// `out[..*n]`. Confidence is each entry's share of the row's weight.
+fn push_row(out: &mut [Prediction], n: &mut usize, row: &[Succ], src: Source) {
+    let total = row.iter().fold(0u64, |a, s| a + u64::from(s.w)).max(1);
+    let mut sorted = [Succ::default(); MAX_SUCC];
+    let len = row.len().min(MAX_SUCC);
+    if let (Some(dst), Some(srcs)) = (sorted.get_mut(..len), row.get(..len)) {
+        dst.copy_from_slice(srcs);
+        dst.sort_unstable_by(|a, b| b.w.cmp(&a.w).then(a.node.cmp(&b.node)));
+    }
+    for s in sorted.get(..len).unwrap_or(&[]) {
+        if *n >= out.len() {
+            return;
+        }
+        if out
+            .get(..*n)
+            .is_some_and(|o| o.iter().any(|p| p.node.0 == s.node))
+        {
+            continue;
+        }
+        if let Some(slot) = out.get_mut(*n) {
+            *slot = Prediction {
+                node: NodeId(s.node),
+                confidence_bp: (u64::from(s.w) * 10_000 / total) as u16,
+                source: src,
+            };
+            *n += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NodeRec {
     off: u32,
@@ -115,6 +153,8 @@ struct Ctx {
     last: Option<u32>,
     before: Option<u32>,
     last_ts: Option<u64>,
+    /// The last operation of an earlier episode, for cross-trigger rows.
+    carry: Option<u32>,
 }
 
 impl Ctx {
@@ -126,6 +166,15 @@ impl Ctx {
             last: None,
             before: None,
             last_ts: ts,
+            carry: None,
+        }
+    }
+
+    /// A new episode of `trigger` after this one.
+    fn next(&self, trigger: Trigger, ts: Option<u64>) -> Self {
+        Self {
+            carry: self.last.or(self.carry),
+            ..Self::start(trigger, ts)
         }
     }
 }
@@ -139,6 +188,9 @@ pub struct AppModel {
     m1: Table,
     /// Second order, keyed by `(prev, cur)`.
     m2: Table,
+    /// Cross-trigger: the first operation of an episode, keyed by the last
+    /// operation of the episode before it and the trigger kind.
+    mx: Table,
     /// The most frequent nodes, exactly the top `MAX_SUCC` of `freq`.
     hot: [Succ; MAX_SUCC],
     hot_len: u8,
@@ -158,6 +210,7 @@ impl AppModel {
             names: Interner::default(),
             m1: Table::default(),
             m2: Table::default(),
+            mx: Table::default(),
             hot: [Succ::default(); MAX_SUCC],
             hot_len: 0,
             dirs: DirStats::default(),
@@ -180,6 +233,7 @@ impl AppModel {
             + self.names.heap_bytes()
             + self.m1.heap_bytes()
             + self.m2.heap_bytes()
+            + self.mx.heap_bytes()
             + self.dirs.heap_bytes()
             + self.scratch.capacity()
     }
@@ -229,7 +283,7 @@ impl AppModel {
         match ev {
             Event::Trigger(t) => {
                 self.end_episode(cfg);
-                self.ctx = Ctx::start(t, Some(ts));
+                self.ctx = self.ctx.next(t, Some(ts));
                 Ok(None)
             }
             Event::Op { op, path } => {
@@ -239,7 +293,7 @@ impl AppModel {
                     .is_some_and(|l| ts.saturating_sub(l) > cfg.idle_gap_ns)
                 {
                     self.end_episode(cfg);
-                    self.ctx = Ctx::start(Trigger::IdleResume, None);
+                    self.ctx = self.ctx.next(Trigger::IdleResume, None);
                 }
                 self.ctx.last_ts = Some(ts);
                 template::template(path, &mut self.dirs, cfg.collapse_after, &mut self.scratch)?;
@@ -267,6 +321,13 @@ impl AppModel {
             && let (Some(b), Some(l)) = (self.ctx.before, self.ctx.last)
         {
             self.m2.add(pair_key(b, l), id, INC, slots)?;
+        }
+        if cfg.max_order >= 1
+            && self.ctx.at_start
+            && let Some(c) = self.ctx.carry
+        {
+            self.mx
+                .add(cross_key(c, self.ctx.trigger), id, INC, slots)?;
         }
         self.bump(id);
         self.ctx.before = if self.ctx.at_start {
@@ -343,6 +404,7 @@ impl AppModel {
     fn decay(&mut self, num: u32, den: u32) {
         self.m1.decay(num, den);
         self.m2.decay(num, den);
+        self.mx.decay(num, den);
         for rec in &mut self.names.nodes {
             rec.freq = (u64::from(rec.freq) * u64::from(num) / u64::from(den.max(1))) as u32;
         }
@@ -352,43 +414,13 @@ impl AppModel {
     /// Writes up to `out.len()` predictions for the next operation.
     pub fn predict(&self, cfg: &Config, out: &mut [Prediction]) -> usize {
         let mut n = 0;
-        let mut push_row = |n: &mut usize, row: &[Succ], ranked: bool, src: Source| {
-            let total = row.iter().fold(0u64, |a, s| a + u64::from(s.w)).max(1);
-            let mut sorted = [Succ::default(); MAX_SUCC];
-            let len = row.len().min(MAX_SUCC);
-            if let (Some(dst), Some(srcs)) = (sorted.get_mut(..len), row.get(..len)) {
-                dst.copy_from_slice(srcs);
-                if !ranked {
-                    dst.sort_unstable_by(|a, b| b.w.cmp(&a.w).then(a.node.cmp(&b.node)));
-                }
-            }
-            for s in sorted.get(..len).unwrap_or(&[]) {
-                if *n >= out.len() {
-                    return;
-                }
-                if out
-                    .get(..*n)
-                    .is_some_and(|o| o.iter().any(|p| p.node.0 == s.node))
-                {
-                    continue;
-                }
-                if let Some(slot) = out.get_mut(*n) {
-                    *slot = Prediction {
-                        node: NodeId(s.node),
-                        confidence_bp: (u64::from(s.w) * 10_000 / total) as u16,
-                        source: src,
-                    };
-                    *n += 1;
-                }
-            }
-        };
         if cfg.max_order >= 2
             && !self.ctx.at_start
             && let (Some(b), Some(l)) = (self.ctx.before, self.ctx.last)
             && let Some(row) = self.m2.get(pair_key(b, l))
             && row.total() >= cfg.min_support2
         {
-            push_row(&mut n, row.succ(), false, Source::Order2);
+            push_row(out, &mut n, row.succ(), Source::Order2);
         }
         if cfg.max_order >= 1 {
             let (key, src) = match (self.ctx.at_start, self.ctx.last) {
@@ -396,10 +428,40 @@ impl AppModel {
                 _ => (start_key(self.ctx.trigger), Source::Trigger),
             };
             if let Some(row) = self.m1.get(key) {
-                push_row(&mut n, row.succ(), false, src);
+                push_row(out, &mut n, row.succ(), src);
             }
         }
-        push_row(&mut n, self.hot(), false, Source::Frequency);
+        push_row(out, &mut n, self.hot(), Source::Frequency);
+        n
+    }
+
+    /// Predicts the first operation of the episode a coming `trigger` will
+    /// start, before it arrives: from the cross-trigger row of the current
+    /// last operation, then from `trigger`'s own per-trigger counters. Only
+    /// the trigger's kind matters for the first; its code for the second.
+    pub fn predict_trigger(&self, cfg: &Config, trigger: Trigger, out: &mut [Prediction]) -> usize {
+        let mut n = 0;
+        if cfg.max_order == 0 {
+            return 0;
+        }
+        if let Some(last) = self.ctx.last.or(self.ctx.carry)
+            && let Some(row) = self.mx.get(cross_key(last, trigger))
+        {
+            push_row(out, &mut n, row.succ(), Source::Cross);
+        }
+        if let Some(row) = self.m1.get(start_key(trigger)) {
+            push_row(out, &mut n, row.succ(), Source::Trigger);
+        }
+        n
+    }
+
+    /// The learned successors of `node` within an episode (first order),
+    /// for looking more than one step ahead.
+    pub fn successors(&self, node: NodeId, out: &mut [Prediction]) -> usize {
+        let mut n = 0;
+        if let Some(row) = self.m1.get(u64::from(node.0)) {
+            push_row(out, &mut n, row.succ(), Source::Order1);
+        }
         n
     }
 
@@ -436,6 +498,7 @@ impl AppModel {
         self.names.shrink();
         self.m1.shrink();
         self.m2.shrink();
+        self.mx.shrink();
         self.dirs.prune_capacity();
         self.scratch.shrink_to_fit();
     }
@@ -474,8 +537,15 @@ impl AppModel {
             mark(row.key as u32);
             row.succ().iter().for_each(|s| mark(s.node));
         }
+        for row in self.mx.rows() {
+            mark((row.key >> 8) as u32);
+            row.succ().iter().for_each(|s| mark(s.node));
+        }
         if let Some(l) = self.ctx.last {
             mark(l);
+        }
+        if let Some(c) = self.ctx.carry {
+            mark(c);
         }
         if let Some(b) = self.ctx.before {
             mark(b);
@@ -534,7 +604,12 @@ impl AppModel {
         );
         self.m2
             .remap(|k| Some(pair_key(f((k >> 32) as u32)?, f(k as u32)?)), f);
+        self.mx.remap(
+            |k| Some((u64::from(f((k >> 8) as u32)?) << 8) | (k & 0xFF)),
+            f,
+        );
         self.ctx.last = self.ctx.last.and_then(f);
+        self.ctx.carry = self.ctx.carry.and_then(f);
         self.ctx.before = self.ctx.before.and_then(f);
         self.names = Interner {
             arena,

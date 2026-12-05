@@ -54,6 +54,35 @@ pub mod sys {
     /// `spec_counters(out_ptr) -> 0`: the caller's coarse abort counters
     /// (ADR-0026), four u64: stale, mismatch, budget, policy.
     pub const SPEC_COUNTERS: u64 = 17;
+    /// `input_read() -> code`: block until the scripted keyboard releases
+    /// the next key; `NoEnt` when the session's script is done (M7).
+    pub const INPUT_READ: u64 = 18;
+    /// `mark(kind, value) -> 0`: kind 0 = the current step is rendered;
+    /// `value` is a checksum of what was rendered (M7 latency endpoint).
+    pub const MARK: u64 = 19;
+    /// `pipe_open(name_ptr, name_len) -> handle`: open the named pipe,
+    /// creating it if needed (M8). The handle has `READ | WRITE`. `read`
+    /// blocks until bytes are there; `write` is all-or-nothing and fails
+    /// with `Again` when the pipe lacks room for the whole message.
+    pub const PIPE_OPEN: u64 = 20;
+    /// `display(handle, op, a, b, c) -> value`: the screen, through a
+    /// display handle with `WRITE` ([`super::handles::DISPLAY`], given only
+    /// to the compositor). See [`super::display`] for the operations (M8c).
+    pub const DISPLAY: u64 = 21;
+    /// `undo_status(handle, out_ptr, out_len) -> len`: a one-line UTF-8
+    /// report of the undo ring: how many steps back are available, and what
+    /// the last restore could not undo. Needs the display handle (M8).
+    pub const UNDO_STATUS: u64 = 22;
+    /// `cfg_diff(root, out_ptr, out_len) -> len`: what the configuration
+    /// layer changes in `/etc` (M10), one line per path: `A` added, `M`
+    /// modified, `D` removed, a space, the path relative to `/etc`. Needs a
+    /// namespace root handle with `READ`.
+    pub const CFG_DIFF: u64 = 23;
+    /// `launch(display, app_ptr, app_len) -> window`: start desktop app
+    /// `app` (one of [`super::keys::APPS`]) in the desktop session, in a
+    /// new window; returns the window number (U4). Only the compositor can:
+    /// it needs the display handle with `WRITE`.
+    pub const LAUNCH: u64 = 24;
 }
 
 /// Handles every new process starts with.
@@ -65,6 +94,81 @@ pub mod handles {
     pub const ROOT: Handle = Handle(1);
     /// The writable RAM filesystem mounted at `/tmp` (`READ | WRITE`).
     pub const TMP: Handle = Handle(2);
+    /// The display (`WRITE`). Only the compositor gets it (M8c).
+    pub const DISPLAY: Handle = Handle(3);
+}
+
+/// `sys::DISPLAY` operations (M8c). Pixels are 32-bit `0x00RRGGBB`.
+pub mod display {
+    /// `info() -> (width << 32) | height` of the screen in pixels.
+    pub const INFO: u64 = 0;
+    /// `present(ptr, stride_px, rect)`: copy pixels from the caller's
+    /// memory to the screen rectangle `rect`. `ptr` points at the pixel
+    /// for the rectangle's top-left corner; rows are `stride_px` pixels
+    /// apart (at least the rectangle's width), or 0 to repeat one row (a
+    /// solid fill). `rect` packs `x | y << 16 | w << 32 | h << 48`.
+    pub const PRESENT: u64 = 1;
+    /// `volatile(rect)`: declare a screen rectangle whose pixels change with
+    /// time alone (a clock, the undo status). Screen comparisons skip it.
+    pub const VOLATILE: u64 = 2;
+
+    /// Pack a rectangle for [`PRESENT`] / [`VOLATILE`].
+    pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> u64 {
+        x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48
+    }
+
+    /// Unpack a rectangle: `(x, y, w, h)`.
+    pub const fn unrect(r: u64) -> (u16, u16, u16, u16) {
+        (
+            r as u16,
+            (r >> 16) as u16,
+            (r >> 32) as u16,
+            (r >> 48) as u16,
+        )
+    }
+}
+
+/// Input events of the desktop session (M8c). The kernel writes them into
+/// the compositor's pipe [`keys::WM_PIPE`] as 4-byte records:
+/// `[keys::EVENT, 0, code lo, code hi]`.
+pub mod keys {
+    /// The name of the compositor's pipe.
+    pub const WM_PIPE: &str = "wm";
+    /// The first byte of a kernel-written event record.
+    pub const EVENT: u8 = 0xFF;
+    /// Size of an event record.
+    pub const EVENT_LEN: usize = 4;
+    /// First byte of a pointer record on the `wm` pipe (U2):
+    /// `[POINTER, buttons, dx lo, dx hi, dy lo, dy hi]`, a relative move in
+    /// pixels (`dy` grows downwards) with the buttons now held (bit 0
+    /// left, bit 1 right, bit 2 middle).
+    pub const POINTER: u8 = 0xFE;
+    /// Length of a pointer record.
+    pub const POINTER_LEN: usize = 6;
+    /// Enter.
+    pub const ENTER: u16 = 10;
+    /// Backspace.
+    pub const BACKSPACE: u16 = 8;
+    /// Tab (the compositor moves the focus).
+    pub const TAB: u16 = 9;
+    /// Escape.
+    pub const ESCAPE: u16 = 27;
+    /// Not a key: the screen must be redrawn from the compositor's state
+    /// (sent after an undo restore, ARCHITECTURE §14 rule 3).
+    pub const REDRAW: u16 = 0xF000;
+    /// Not a key: one second passed (the clock widget).
+    pub const TICK: u16 = 0xF001;
+    /// The undo hotkey (F12). The kernel consumes it; apps never see it.
+    pub const UNDO: u16 = 0xF00C;
+    /// The compositor asks a client to close its window (its close box,
+    /// U3).
+    pub const CLOSE: u16 = 0xF00D;
+    /// Switch to workspace 1..=4 (F1..F4, U3): `WORKSPACE + n - 1`.
+    pub const WORKSPACE: u16 = 0xF010;
+    /// Start app `n` of [`APPS`] (F5, F6, ..., U4): `LAUNCH + n`.
+    pub const LAUNCH: u16 = 0xF020;
+    /// The apps the compositor can start: `(name, image)`.
+    pub const APPS: &[(&str, &str)] = &[("files", "/bin/jfiles"), ("settings", "/bin/jsettings")];
 }
 
 /// Process exit codes with a fixed meaning.
@@ -134,10 +238,14 @@ pub enum Errno {
     NotEmpty = 16,
     /// The filesystem is full (its size or inode cap).
     NoSpace = 17,
+    /// Try again later (a pipe has no room for the whole message).
+    Again = 18,
+    /// Too many symbolic links were followed resolving a path (M10).
+    Loop = 19,
 }
 
 impl Errno {
-    const ALL: [Errno; 17] = [
+    const ALL: [Errno; 19] = [
         Errno::NoSys,
         Errno::Inval,
         Errno::Fault,
@@ -155,6 +263,8 @@ impl Errno {
         Errno::Exist,
         Errno::NotEmpty,
         Errno::NoSpace,
+        Errno::Again,
+        Errno::Loop,
     ];
 
     /// The value placed in `rax`: `-(errno)` as a two's-complement u64.
@@ -229,8 +339,10 @@ pub enum FileKind {
     Regular = 1,
     /// Directory.
     Directory = 2,
-    /// Character device (the console).
+    /// Character device (the console, `/dev/null`, ...).
     CharDevice = 3,
+    /// Symbolic link (M10).
+    Symlink = 4,
 }
 
 impl FileKind {
@@ -240,6 +352,7 @@ impl FileKind {
             1 => Some(Self::Regular),
             2 => Some(Self::Directory),
             3 => Some(Self::CharDevice),
+            4 => Some(Self::Symlink),
             _ => None,
         }
     }
@@ -357,6 +470,17 @@ mod tests {
         assert_eq!(Errno::NoEnt as u16, 8);
         assert_eq!(Errno::NotCapable as u16, 13);
         assert_eq!(Errno::NoEnt.to_return(), (-8i64) as u64);
+        assert_eq!(Errno::Again as u16, 18);
+    }
+
+    #[test]
+    fn display_rects_roundtrip() {
+        let r = display::rect(1, 2, 640, 480);
+        assert_eq!(display::unrect(r), (1, 2, 640, 480));
+        assert_eq!(
+            display::unrect(display::rect(u16::MAX, 0, 0, u16::MAX)),
+            (u16::MAX, 0, 0, u16::MAX)
+        );
     }
 
     #[test]

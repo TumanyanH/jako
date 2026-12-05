@@ -54,6 +54,14 @@ impl<O> HandleTable<O> {
         self.generation
     }
 
+    /// Every live handle with its capability, in handle order.
+    pub fn iter(&self) -> impl Iterator<Item = (Handle, &Capability<O>)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((Handle(u32::try_from(i).ok()?), c.as_ref()?)))
+    }
+
     /// Number of live handles.
     pub fn len(&self) -> usize {
         self.slots.iter().flatten().count()

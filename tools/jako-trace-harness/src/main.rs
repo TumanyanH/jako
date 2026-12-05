@@ -42,6 +42,12 @@ usage:
                                        (0 = off)
   jako-trace-harness check FILE...     parse, and look for unscrubbed personal data
   jako-trace-harness syscalls          list the traced syscalls
+  jako-trace-harness power [--seconds N] FILE...
+                                       RAPL cross-check (M7): package power while
+                                       idle and while one thread replays the
+                                       fixtures through the learner and predictor;
+                                       prints `power: ... delta_w=W` (needs
+                                       readable /sys/class/powercap energy_uj)
 
 backends:
   ptrace  unprivileged (traces the harness's own child); default
@@ -58,6 +64,7 @@ fn main() -> ExitCode {
         Some("record") => record(args.get(1..).unwrap_or(&[])),
         Some("eval") => evaluate(args.get(1..).unwrap_or(&[])),
         Some("check") => check(args.get(1..).unwrap_or(&[])),
+        Some("power") => power(args.get(1..).unwrap_or(&[])),
         Some("syscalls") => {
             for (nr, name, kind) in linux::SYSCALLS {
                 println!("{nr:4} {name:12} {kind:?}");
@@ -290,5 +297,101 @@ fn check(files: &[String]) -> Result<(), String> {
     if bad > 0 {
         return Err(format!("{bad} line(s) with personal data"));
     }
+    Ok(())
+}
+
+/// The RAPL package domains: `(energy_uj path, max_energy_range_uj)`.
+fn rapl_packages() -> Result<Vec<(PathBuf, u64)>, String> {
+    let base = std::path::Path::new("/sys/class/powercap");
+    let mut out = Vec::new();
+    let entries = std::fs::read_dir(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    for e in entries.flatten() {
+        let dir = e.path();
+        let name = std::fs::read_to_string(dir.join("name")).unwrap_or_default();
+        if !name.trim().starts_with("package") {
+            continue;
+        }
+        let max = std::fs::read_to_string(dir.join("max_energy_range_uj"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(u64::MAX);
+        out.push((dir.join("energy_uj"), max));
+    }
+    if out.is_empty() {
+        return Err("no RAPL package domain under /sys/class/powercap".into());
+    }
+    Ok(out)
+}
+
+fn rapl_read(domains: &[(PathBuf, u64)]) -> Result<Vec<u64>, String> {
+    domains
+        .iter()
+        .map(|(p, _)| {
+            std::fs::read_to_string(p)
+                .map_err(|e| {
+                    format!(
+                        "{}: {e} (RAPL needs root, or a readable energy_uj)",
+                        p.display()
+                    )
+                })?
+                .trim()
+                .parse()
+                .map_err(|_| format!("{}: not a number", p.display()))
+        })
+        .collect()
+}
+
+/// Joules used between two readings, handling counter wrap.
+fn rapl_joules(domains: &[(PathBuf, u64)], a: &[u64], b: &[u64]) -> f64 {
+    domains
+        .iter()
+        .zip(a.iter().zip(b))
+        .map(|((_, max), (x, y))| {
+            let d = if y >= x { y - x } else { max - x + y };
+            d as f64 / 1e6
+        })
+        .sum()
+}
+
+fn power(args: &[String]) -> Result<(), String> {
+    let mut seconds = 3.0f64;
+    let mut files = args;
+    if let [flag, v, rest @ ..] = files
+        && flag == "--seconds"
+    {
+        seconds = v.parse().map_err(|_| "--seconds wants a number")?;
+        files = rest;
+    }
+    if files.is_empty() {
+        return Err("power: no fixture files".into());
+    }
+    let traces: Vec<fixture::Trace> = files.iter().map(|f| load(f)).collect::<Result<_, _>>()?;
+    let domains = rapl_packages()?;
+    let window = std::time::Duration::from_secs_f64(seconds);
+    // Idle baseline.
+    let e0 = rapl_read(&domains)?;
+    let t0 = std::time::Instant::now();
+    std::thread::sleep(window);
+    let e1 = rapl_read(&domains)?;
+    let idle_w = rapl_joules(&domains, &e0, &e1) / t0.elapsed().as_secs_f64();
+    // One thread replaying the fixtures through the learner and predictor.
+    let e2 = rapl_read(&domains)?;
+    let t1 = std::time::Instant::now();
+    let mut ops = 0u64;
+    while t1.elapsed() < window {
+        for t in &traces {
+            let mut l = jako_learner::Learner::new(Config::default());
+            let r = eval::replay(&mut l, t, None, |_| {}).map_err(|_| "out of memory")?;
+            ops += r.records as u64;
+        }
+    }
+    let busy_s = t1.elapsed().as_secs_f64();
+    let e3 = rapl_read(&domains)?;
+    let busy_w = rapl_joules(&domains, &e2, &e3) / busy_s;
+    println!(
+        "power: idle_w={idle_w:.3} busy_w={busy_w:.3} delta_w={:.3} ops_per_s={:.0} seconds={seconds}",
+        busy_w - idle_w,
+        ops as f64 / busy_s
+    );
     Ok(())
 }

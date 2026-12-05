@@ -22,6 +22,9 @@
 
 extern crate alloc;
 
+pub mod jakofs;
+pub mod ns;
+pub mod overlay;
 pub mod tar;
 pub mod tmpfs;
 
@@ -58,6 +61,19 @@ pub enum FsError {
 enum Data<'a> {
     Dir(Vec<Ino>),
     File(&'a [u8]),
+    /// A file whose body is on a device: byte offset and size.
+    Extent(u64, u64),
+    /// A symbolic link and its target (followed by the namespace walker,
+    /// `ns`, never by [`Fs::lookup`]).
+    Symlink(&'a str),
+}
+
+/// What [`Fs::insert`] adds.
+enum NewKind<'a> {
+    Dir,
+    Bytes(&'a [u8]),
+    Extent(u64, u64),
+    Symlink(&'a str),
 }
 
 #[derive(Debug)]
@@ -92,16 +108,40 @@ impl<'a> Fs<'a> {
         let mut fs = Self::empty();
         for entry in tar::Reader::new(archive) {
             let entry = entry.map_err(FsError::Tar)?;
-            fs.insert(&entry.path, entry.kind)?;
+            let kind = match entry.kind {
+                tar::EntryKind::Dir => NewKind::Dir,
+                tar::EntryKind::File(b) => NewKind::Bytes(b),
+                tar::EntryKind::Symlink(t) => NewKind::Symlink(t),
+            };
+            fs.insert(&entry.path, kind)?;
         }
+        fs.sort();
+        Ok(fs)
+    }
+
+    /// Build the tree from the entries [`tar::scan`] found on a device. File
+    /// bodies stay on the device: see [`Fs::extent`].
+    pub fn from_extents(entries: &[tar::Extent]) -> Result<Self, FsError> {
+        let mut fs = Self::empty();
+        for (path, extent) in entries {
+            let kind = match *extent {
+                None => NewKind::Dir,
+                Some((off, size)) => NewKind::Extent(off, size),
+            };
+            fs.insert(path, kind)?;
+        }
+        fs.sort();
+        Ok(fs)
+    }
+
+    fn sort(&mut self) {
         // Deterministic readdir order.
-        let names: Vec<String> = fs.nodes.iter().map(|n| n.name.clone()).collect();
-        for node in &mut fs.nodes {
+        let names: Vec<String> = self.nodes.iter().map(|n| n.name.clone()).collect();
+        for node in &mut self.nodes {
             if let Data::Dir(children) = &mut node.data {
                 children.sort_by(|a, b| names.get(a.0 as usize).cmp(&names.get(b.0 as usize)));
             }
         }
-        Ok(fs)
     }
 
     fn node(&self, ino: Ino) -> Result<&Node<'a>, Errno> {
@@ -114,7 +154,7 @@ impl<'a> Fs<'a> {
                 .iter()
                 .copied()
                 .find(|c| self.node(*c).is_ok_and(|n| n.name == name)),
-            Data::File(_) => None,
+            Data::File(_) | Data::Extent(..) | Data::Symlink(_) => None,
         }
     }
 
@@ -136,12 +176,12 @@ impl<'a> Fs<'a> {
         ino
     }
 
-    fn insert(&mut self, path: &str, kind: tar::EntryKind<'a>) -> Result<(), FsError> {
+    fn insert(&mut self, path: &str, kind: NewKind<'a>) -> Result<(), FsError> {
         let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         if parts.is_empty() {
             return match kind {
-                tar::EntryKind::Dir => Ok(()), // "./" or "/" entry for the root
-                tar::EntryKind::File(_) => Err(FsError::BadPath(String::from(path))),
+                NewKind::Dir => Ok(()), // "./" or "/" entry for the root
+                _ => Err(FsError::BadPath(String::from(path))),
             };
         }
         if parts
@@ -156,20 +196,26 @@ impl<'a> Fs<'a> {
             let existing = self.child(dir, name);
             let is_last = i == last;
             match (existing, is_last, &kind) {
-                (Some(ino), false, _) | (Some(ino), true, tar::EntryKind::Dir) => {
+                (Some(ino), false, _) | (Some(ino), true, NewKind::Dir) => {
                     if !matches!(self.node(ino).map(|n| &n.data), Ok(Data::Dir(_))) {
                         return Err(FsError::Conflict(String::from(path)));
                     }
                     dir = ino;
                 }
-                (Some(_), true, tar::EntryKind::File(_)) => {
+                (Some(_), true, _) => {
                     return Err(FsError::Conflict(String::from(path)));
                 }
-                (None, false, _) | (None, true, tar::EntryKind::Dir) => {
+                (None, false, _) | (None, true, NewKind::Dir) => {
                     dir = self.add(dir, name, Data::Dir(Vec::new()));
                 }
-                (None, true, tar::EntryKind::File(bytes)) => {
+                (None, true, NewKind::Bytes(bytes)) => {
                     self.add(dir, name, Data::File(bytes));
+                }
+                (None, true, NewKind::Extent(off, size)) => {
+                    self.add(dir, name, Data::Extent(*off, *size));
+                }
+                (None, true, NewKind::Symlink(t)) => {
+                    self.add(dir, name, Data::Symlink(t));
                 }
             }
         }
@@ -218,8 +264,17 @@ impl<'a> Fs<'a> {
     pub fn kind(&self, ino: Ino) -> Result<FileKind, Errno> {
         Ok(match self.node(ino)?.data {
             Data::Dir(_) => FileKind::Directory,
-            Data::File(_) => FileKind::Regular,
+            Data::File(_) | Data::Extent(..) => FileKind::Regular,
+            Data::Symlink(_) => FileKind::Symlink,
         })
+    }
+
+    /// The target of a symbolic link (`Inval` for anything else).
+    pub fn readlink(&self, ino: Ino) -> Result<&'a str, Errno> {
+        match self.node(ino)?.data {
+            Data::Symlink(t) => Ok(t),
+            _ => Err(Errno::Inval),
+        }
     }
 
     /// Metadata.
@@ -228,6 +283,8 @@ impl<'a> Fs<'a> {
         let (kind, size) = match node.data {
             Data::Dir(_) => (FileKind::Directory, 0),
             Data::File(bytes) => (FileKind::Regular, bytes.len() as u64),
+            Data::Extent(_, size) => (FileKind::Regular, size),
+            Data::Symlink(t) => (FileKind::Symlink, t.len() as u64),
         };
         Ok(Stat {
             kind,
@@ -242,10 +299,21 @@ impl<'a> Fs<'a> {
         Ok(self.node(ino)?.version)
     }
 
-    /// Whole contents of a regular file.
+    /// Whole contents of a regular file in memory. A file on a device
+    /// gives `Inval` (use [`Fs::extent`]).
     pub fn contents(&self, ino: Ino) -> Result<&'a [u8], Errno> {
         match self.node(ino)?.data {
             Data::File(bytes) => Ok(bytes),
+            Data::Extent(..) | Data::Symlink(_) => Err(Errno::Inval),
+            Data::Dir(_) => Err(Errno::IsDir),
+        }
+    }
+
+    /// Where a file on a device lives: `(byte offset, size)`.
+    pub fn extent(&self, ino: Ino) -> Result<(u64, u64), Errno> {
+        match self.node(ino)?.data {
+            Data::Extent(off, size) => Ok((off, size)),
+            Data::File(_) | Data::Symlink(_) => Err(Errno::Inval),
             Data::Dir(_) => Err(Errno::IsDir),
         }
     }
@@ -273,7 +341,7 @@ impl<'a> Fs<'a> {
                 };
                 Ok(Some((ino, self.node(ino)?.name.as_str(), self.kind(ino)?)))
             }
-            Data::File(_) => Err(Errno::NotDir),
+            Data::File(_) | Data::Extent(..) | Data::Symlink(_) => Err(Errno::NotDir),
         }
     }
 
@@ -393,5 +461,62 @@ mod tests {
         ));
         let dotdot = write(&[Entry::file("x/../y", b"1")]).unwrap();
         assert!(matches!(Fs::from_tar(&dotdot), Err(FsError::BadPath(_))));
+    }
+
+    #[test]
+    fn scan_finds_extents_that_match_the_bodies() {
+        let big = alloc::vec![7u8; 1300];
+        let archive = tar::write(&[
+            tar::Entry::dir("notes"),
+            tar::Entry::file("notes/a.md", b"hello"),
+            tar::Entry::file("notes/b.md", &big),
+            tar::Entry::file("conf", b""),
+        ])
+        .unwrap();
+        let mut reads = 0;
+        let entries = tar::scan(
+            |off, buf: &mut [u8]| {
+                reads += 1;
+                let at = off as usize;
+                match archive.get(at..at + buf.len()) {
+                    Some(src) => {
+                        buf.copy_from_slice(src);
+                        Ok(())
+                    }
+                    None => Err(()),
+                }
+            },
+            16,
+        )
+        .unwrap();
+        assert_eq!(reads, 5, "one read per header plus the end marker");
+        let fs = Fs::from_extents(&entries).unwrap();
+        for (path, want) in [
+            ("notes/a.md", &b"hello"[..]),
+            ("notes/b.md", &big[..]),
+            ("conf", &b""[..]),
+        ] {
+            let ino = fs.lookup(Ino::ROOT, path).unwrap();
+            let (off, size) = fs.extent(ino).unwrap();
+            assert_eq!(off % 512, 0);
+            assert_eq!(
+                &archive[off as usize..(off + size) as usize],
+                want,
+                "{path}"
+            );
+            assert_eq!(fs.stat(ino).unwrap().size, size);
+            assert_eq!(fs.contents(ino), Err(Errno::Inval));
+        }
+        assert_eq!(
+            fs.readdir(fs.lookup(Ino::ROOT, "notes").unwrap(), 1)
+                .unwrap()
+                .map(|e| e.1),
+            Some("b.md")
+        );
+        // Entry limit and read errors.
+        assert!(matches!(
+            tar::scan(|_, _| Err::<(), _>(()), 4),
+            Err(tar::ScanError::Read(()))
+        ));
     }
 }

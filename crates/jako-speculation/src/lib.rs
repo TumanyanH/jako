@@ -60,4 +60,5 @@ pub use engine::{
 };
 pub use governor::{Governor, GovernorInputs, Thermal};
 pub use jako_mm::DomainId;
+pub use jako_recovery::BranchState;
 pub use readset::{ObjectId, ReadSet, Versions};

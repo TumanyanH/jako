@@ -5,6 +5,7 @@
 //! only provides its backing memory and turns physical addresses into usable
 //! pointers.
 
+pub mod dma;
 pub mod heap;
 pub mod paging;
 pub(crate) mod probe;

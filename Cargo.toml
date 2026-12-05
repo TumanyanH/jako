@@ -16,13 +16,21 @@ members = [
     "crates/jako-recovery",
     "crates/jako-wasm",
     "crates/jako-intent-api",
+    "crates/jako-linux",
+    "crates/jako-theme",
+    "crates/jako-acpi",
+    "crates/jako-ui",
+    "crates/jako-settings",
+    "crates/jako-disk",
     "tools/jako-trace-harness",
     "user/jako-rt",
     "user/jako-wasmrt",
+    "user/jako-desk",
     "apps/hello",
     "apps/cat",
     "apps/spin",
     "apps/notes",
+    "apps/jdocs",
     "services/analyze",
     "xtask",
 ]
@@ -44,6 +52,12 @@ default-members = [
     "crates/jako-recovery",
     "crates/jako-wasm",
     "crates/jako-intent-api",
+    "crates/jako-linux",
+    "crates/jako-theme",
+    "crates/jako-acpi",
+    "crates/jako-ui",
+    "crates/jako-settings",
+    "crates/jako-disk",
     "xtask",
 ]
 
@@ -82,6 +96,13 @@ codegen-units = 1
 
 # The interpreter is unusably slow unoptimized (and ring-3 / QEMU runs are
 # slower still), so optimize it even in dev and test builds.
+# SHA-256 over whole generations (M12): ~60 MB per verification.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
 [profile.dev.package.wasmi]
 opt-level = 2
 [profile.dev.package.wasmi_core]
@@ -89,4 +110,9 @@ opt-level = 2
 [profile.dev.package.wasmi_ir]
 opt-level = 2
 [profile.dev.package.wasmparser]
+opt-level = 2
+# The frame layer's per-word and per-pixel loops (memory digests, page
+# copies, framebuffer readback) run over megabytes per undo step in the M8
+# boot tests; unoptimized, they dominate the run under TCG.
+[profile.dev.package.jako-arch-x86_64]
 opt-level = 2
