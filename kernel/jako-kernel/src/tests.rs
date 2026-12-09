@@ -3220,6 +3220,15 @@ fn tiled(l: &Layout, i: u32) -> (u32, u32, u32, u32) {
 
 /// U3: drag a title bar and the window moves; drag the grip and it
 /// resizes; a click raises the window under it; the close box closes it.
+/// A drag repaints only the box the window left and entered: the screen it
+/// leaves must be the one a full redraw of the same state gives.
+fn redraw_changes_nothing(what: &str) -> TestResult {
+    let drawn = screen()?;
+    undo::post_event(keys::REDRAW);
+    settle()?;
+    same_screen(&screen()?, &drawn, what)
+}
+
 fn windows_move_resize_raise_and_close() -> TestResult {
     with_scheduler(|| {
         let r = (|| {
@@ -3242,6 +3251,7 @@ fn windows_move_resize_raise_and_close() -> TestResult {
                 pixel(x1 + w1 - 30, ty)? != accent,
                 "window 1's title is still where it was"
             );
+            redraw_changes_nothing("after the move")?;
             // It is on top of window 0 where they overlap.
             ensure!(
                 pixel(nx + 5, ny + l.border + 4)? == accent,
@@ -3259,6 +3269,7 @@ fn windows_move_resize_raise_and_close() -> TestResult {
                 pixel(nx + rw + 20, ny + rh / 2)? != t.color(Color::Surface) || nx + rw + 20 >= x1,
                 "the old body is still drawn right of the new edge"
             );
+            redraw_changes_nothing("after the resize")?;
             // Raise window 0 by clicking its title, left of window 1.
             let (x0, y0, _, _) = tiled(&l, 0);
             p.click(x0 + 10, y0 + l.border + 4)?;

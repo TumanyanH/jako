@@ -141,13 +141,14 @@ pub fn present(space: &AddressSpace, ptr: u64, stride: u64, r: u64) -> Result<()
     let mut row = vec![0u32; rect.w as usize];
     let mut bytes = vec![0u8; rect.w as usize * 4];
     for y in rect.y..rect.y + rect.h {
-        let at = u64::from(y - rect.y) * stride * 4;
-        let addr = ptr.checked_add(at).ok_or(Errno::Fault)?;
-        space
-            .copy_from_user(addr, &mut bytes)
-            .map_err(|_| Errno::Fault)?;
-        for (px, b) in row.iter_mut().zip(bytes.as_chunks::<4>().0) {
-            *px = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+        // Stride 0 repeats the first row: copy and convert it only once.
+        if stride != 0 || y == rect.y {
+            let at = u64::from(y - rect.y) * stride * 4;
+            let addr = ptr.checked_add(at).ok_or(Errno::Fault)?;
+            space
+                .copy_from_user(addr, &mut bytes)
+                .map_err(|_| Errno::Fault)?;
+            arch::fb::pixels_from_le(&bytes, &mut row);
         }
         let mut g = DISPLAY.lock();
         let d = g.as_mut().ok_or(Errno::NoEnt)?;

@@ -367,6 +367,14 @@ impl Win {
 
     /// Draw everything into a fresh surface and put it on screen.
     fn draw_full(&mut self, st: &Style, focused: bool, disp: Handle) {
+        self.paint_full(st, focused);
+        let all = Rect::new(0, 0, self.at.w, self.at.h);
+        self.surf.present(disp, all, self.at.x, self.at.y);
+    }
+
+    /// Paint the whole window into its surface, at its current size,
+    /// without presenting it.
+    fn paint_full(&mut self, st: &Style, focused: bool) {
         if (self.surf.w, self.surf.h) != (self.at.w, self.at.h) {
             self.surf = Surface::new(self.at.w, self.at.h);
         }
@@ -385,7 +393,6 @@ impl Win {
             self.rows = new;
             self.paint_grip(st);
         }
-        self.surf.present(disp, all, self.at.x, self.at.y);
     }
 }
 
@@ -459,6 +466,63 @@ fn settings() -> (String, bool) {
 
 /// The generated fallback of `cursor/default`: an arrow, white with a
 /// black outline, its hotspot at the top-left.
+/// Merge runs of pointer motion that arrived together into one record, so
+/// a burst of mouse packets costs one frame instead of one each. `held` is
+/// the buttons held before the first record. A record only joins the one
+/// before it when both hold the same buttons and that one pressed none, so
+/// a press still lands where its own packet put the pointer. Each delta is
+/// first cut to the motion the screen's edges allow from `at` (on a
+/// `w` × `h` screen, as [`Wm::pointer`] clamps), so the final position and
+/// buttons are exactly those of handling every record.
+fn coalesce(records: Vec<Record>, mut held: u8, mut at: (i32, i32), w: u32, h: u32) -> Vec<Record> {
+    let (max_x, max_y) = (w as i32 - 1, h as i32 - 1);
+    let mut out: Vec<Record> = Vec::with_capacity(records.len());
+    // Whether the last record in `out` is a pointer record that may grow.
+    let mut open = false;
+    for r in records {
+        if let Record::Pointer { buttons, dx, dy } = r {
+            let to = (
+                (at.0 + i32::from(dx)).clamp(0, max_x),
+                (at.1 + i32::from(dy)).clamp(0, max_y),
+            );
+            // Within the screen, so it fits an i16 (the screen is under
+            // 32768 pixels wide).
+            let (dx, dy) = ((to.0 - at.0) as i16, (to.1 - at.1) as i16);
+            at = to;
+            let r = Record::Pointer { buttons, dx, dy };
+            if open
+                && let Some(Record::Pointer {
+                    buttons: b,
+                    dx: px,
+                    dy: py,
+                }) = out.last_mut()
+                && *b == buttons
+                && let (Some(x), Some(y)) = (px.checked_add(dx), py.checked_add(dy))
+            {
+                (*px, *py) = (x, y);
+                continue;
+            }
+            open = buttons & !held == 0;
+            held = buttons;
+            out.push(r);
+        } else {
+            open = false;
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// The smallest rectangle holding `a` and `b`, clipped to a `w` × `h`
+/// screen.
+fn bounding(a: Rect, b: Rect, w: u32, h: u32) -> Rect {
+    let x0 = a.x.min(b.x).min(w);
+    let y0 = a.y.min(b.y).min(h);
+    let x1 = (a.x + a.w).max(b.x + b.w).min(w);
+    let y1 = (a.y + a.h).max(b.y + b.h).min(h);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 fn arrow() -> Image {
     const ROWS: [&str; 16] = [
         "X..........",
@@ -723,6 +787,7 @@ impl Wm {
             return;
         };
         let o = d.orig;
+        let before = w.at;
         w.at = match d.mode {
             DragMode::Move => Rect::new(
                 (o.x as i32 + dx).clamp(0, sw - 40) as u32,
@@ -738,7 +803,20 @@ impl Wm {
             ),
         };
         w.placed = true;
-        self.draw_all();
+        let after = w.at;
+        if after == before {
+            return;
+        }
+        // Only the window changed, and only where it was and where it is
+        // now: repaint that box from the compositor's state instead of
+        // the whole screen. A move keeps the window's pixels; a resize
+        // paints them again at the new size.
+        if (after.w, after.h) != (before.w, before.h) {
+            let focused = self.focus == Some(d.win);
+            w.paint_full(&self.style, focused);
+        }
+        let r = bounding(before, after, self.w, self.h);
+        self.repaint(r, false);
     }
 
     /// The screen's pixels in `r` as the compositor's state says they are,
@@ -1094,7 +1172,8 @@ fn run() -> Result<(), Errno> {
     loop {
         let n = sys::read(wm, &mut buf)?;
         pending.extend_from_slice(buf.get(..n).unwrap_or(&[]));
-        for record in parse(&mut pending) {
+        let records = coalesce(parse(&mut pending), s.buttons, (s.px, s.py), s.w, s.h);
+        for record in records {
             match record {
                 Record::Event(code) => s.event(code)?,
                 Record::Pointer { buttons, dx, dy } => s.pointer(buttons, dx, dy),

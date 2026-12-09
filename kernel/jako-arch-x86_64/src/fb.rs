@@ -122,6 +122,16 @@ pub fn write_row(x: u32, y: u32, pixels: &[u32]) -> usize {
     n
 }
 
+/// Convert little-endian pixels as user space sends them to `0x00RRGGBB`,
+/// ignoring the top byte. Pure computation; it lives here so it is compiled
+/// optimized with the rest of the frame layer (see `Cargo.toml`): unoptimized,
+/// this loop alone kept a CPU busy while a window was dragged.
+pub fn pixels_from_le(bytes: &[u8], out: &mut [u32]) {
+    for (px, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *px = u32::from_le_bytes(*b) & 0x00FF_FFFF;
+    }
+}
+
 /// Read row `y` from column `x` into `out` (`0x00RRGGBB`), clipped to the
 /// screen. Returns the number of pixels read.
 pub fn read_row(x: u32, y: u32, out: &mut [u32]) -> usize {
