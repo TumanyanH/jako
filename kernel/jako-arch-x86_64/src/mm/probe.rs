@@ -8,7 +8,6 @@
 
 use crate::trap::TrapFrame;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 global_asm!(
     r#"
@@ -41,9 +40,6 @@ unsafe extern "C" {
     static jako_probe_fixup: u8;
 }
 
-/// Address of the last fault taken by a probe.
-static LAST_FAULT: AtomicU64 = AtomicU64::new(0);
-
 /// A probe hit a page fault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fault {
@@ -62,19 +58,17 @@ pub fn probe_read_u8(addr: u64) -> Result<u8, Fault> {
     if result.faulted == 0 {
         Ok(result.value as u8)
     } else {
-        Err(Fault {
-            addr: LAST_FAULT.load(Ordering::Relaxed),
-        })
+        // A one-byte load faults at exactly the address it reads.
+        Err(Fault { addr })
     }
 }
 
 /// Called by the page-fault handler. Returns `true` if the fault came from a
 /// probe and the frame was redirected to the fixup path.
-pub(crate) fn fixup(frame: &mut TrapFrame, cr2: u64) -> bool {
+pub(crate) fn fixup(frame: &mut TrapFrame, _cr2: u64) -> bool {
     if frame.rip != (&raw const jako_probe_insn) as u64 {
         return false;
     }
-    LAST_FAULT.store(cr2, Ordering::Relaxed);
     frame.rip = (&raw const jako_probe_fixup) as u64;
     true
 }

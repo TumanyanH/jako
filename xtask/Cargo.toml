@@ -10,7 +10,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jako-disk = { path = "../crates/jako-disk" }
 jako-fs = { path = "../crates/jako-fs" }
+jako-linux = { path = "../crates/jako-linux" }
+jako-theme = { path = "../crates/jako-theme" }
+png = "0.18.1"
+ttf-parser = "0.25.1"
 
 [lints]
 workspace = true

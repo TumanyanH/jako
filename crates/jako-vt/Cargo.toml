@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-vt"
+description = "The terminal emulator's portable core (U5): an xterm-compatible parser, the cell grid it draws into, and the bytes keys send."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

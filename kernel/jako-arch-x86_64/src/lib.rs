@@ -7,15 +7,25 @@
 
 extern crate alloc;
 
+pub mod acpi;
 mod apic;
 pub mod boot;
 pub mod cpu;
+pub mod fb;
+pub mod fpu;
 mod gdt;
+pub mod irq;
 pub mod mm;
+pub mod pci;
+mod percpu;
 mod pic;
 mod port;
+pub mod power;
+pub mod ps2;
 pub mod qemu;
+pub mod rtc;
 pub mod serial;
+pub mod smp;
 pub mod sync;
 mod syscall;
 pub mod task;
@@ -23,6 +33,7 @@ pub mod timer;
 pub mod trap;
 
 pub use boot::{BootInfo, BootModule, Firmware};
+pub use percpu::MAX_CPUS;
 
 /// Defines the kernel entry point.
 ///

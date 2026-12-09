@@ -355,3 +355,71 @@ fn confidence_is_a_share_of_the_row() {
     assert_eq!(out[0].confidence_bp, 7_500);
     assert_eq!(out[1].confidence_bp, 2_500);
 }
+
+/// Cross-trigger rows: which note a key press leads to depends on the note
+/// before it, and is predicted before the key arrives.
+#[test]
+fn predicts_the_next_episode_across_a_trigger() {
+    let mut l = Learner::new(Config::default());
+    let a = app();
+    let mut t = 0;
+    let mut op = |l: &mut Learner, path: &str| {
+        t += 10 * MS;
+        l.observe(
+            a,
+            t,
+            Event::Op {
+                op: OpKind::Open,
+                path,
+            },
+        )
+        .unwrap()
+    };
+    // From "x" the user goes on to "y" 3 times in 4, else to "z"; from "y"
+    // always back to "x". Keys carry the link index as their code.
+    for round in 0..40 {
+        l.observe(a, 0, Event::Trigger(Trigger::Input(0))).unwrap();
+        op(&mut l, "/docs/x.md");
+        let next = if round % 4 == 3 {
+            "/docs/z.md"
+        } else {
+            "/docs/y.md"
+        };
+        l.observe(a, 0, Event::Trigger(Trigger::Input(1))).unwrap();
+        op(&mut l, next);
+        op(&mut l, "/docs/after.md");
+    }
+    l.observe(a, 0, Event::Trigger(Trigger::Input(0))).unwrap();
+    op(&mut l, "/docs/x.md");
+    let mut out = [Prediction::default(); 4];
+    // The code (7) is unknown and unseen: the cross row still answers.
+    let n = l.predict_trigger(a, Trigger::Input(7), &mut out);
+    assert!(n >= 2, "{n} predictions");
+    let m = l.model(a).unwrap();
+    let path = |p: &Prediction| m.describe(p.node).unwrap().1;
+    assert_eq!(path(&out[0]), "/docs/y.md");
+    assert_eq!(out[0].source, Source::Cross);
+    assert!(
+        (7_000..=8_000).contains(&out[0].confidence_bp),
+        "{}",
+        out[0].confidence_bp
+    );
+    assert_eq!(path(&out[1]), "/docs/z.md");
+    // Lookahead inside an episode: y is followed by after.md.
+    let y = out[0].node;
+    let mut succ = [Prediction::default(); 2];
+    assert_eq!(l.successors(a, y, &mut succ), 1);
+    assert_eq!(m.describe(succ[0].node).unwrap().1, "/docs/after.md");
+    // The rows survive pruning: shrink the model and predict again.
+    let mut l2 = l;
+    if let Some(slot) = l2.apps.iter_mut().find(|s| s.model.app() == a) {
+        let cap = slot.model.mem_bytes() * 3 / 4;
+        slot.model.enforce(cap);
+    }
+    let mut out2 = [Prediction::default(); 4];
+    let n2 = l2.predict_trigger(a, Trigger::Input(7), &mut out2);
+    let m2 = l2.model(a).unwrap();
+    if n2 > 0 {
+        assert_eq!(m2.describe(out2[0].node).unwrap().1, "/docs/y.md");
+    }
+}

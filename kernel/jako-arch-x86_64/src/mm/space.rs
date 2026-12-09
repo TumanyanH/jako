@@ -76,6 +76,26 @@ impl Access {
     }
 }
 
+/// A fast 64-bit hash over words (not cryptographic): enough to tell two
+/// memory images apart in tests and undo verification.
+struct Hasher(u64);
+
+impl Hasher {
+    fn new() -> Self {
+        Self(0x6A09_E667_F3BC_C908)
+    }
+    fn word(&mut self, w: u64) {
+        self.0 = (self.0 ^ w)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        z ^ (z >> 33)
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     /// Physical address of this space's PML4.
@@ -137,8 +157,42 @@ fn for_each_user_leaf(
     Ok(())
 }
 
-/// Make the page behind `e` privately writable if it is COW. Callers hold `LOCK`.
-fn break_cow(e: *mut u64, virt: u64) -> Result<(), MapError> {
+/// Visit every present user leaf entry in `[start, end)` under `root`,
+/// skipping absent tables a whole table at a time, until `f` returns
+/// `false` (the page it returned `false` for counts as visited). Returns
+/// where to resume: `end` once the walk is complete. Callers hold `LOCK`.
+fn for_each_leaf_in(
+    root: u64,
+    start: u64,
+    end: u64,
+    mut f: impl FnMut(u64, *mut u64) -> bool,
+) -> u64 {
+    let mut v = start;
+    'pages: while v < end {
+        let mut table = root;
+        for shift in [39u32, 30, 21] {
+            let value = read(entry(table, ((v >> shift) & 511) as usize));
+            if value & Flags::PRESENT.0 == 0 || Flags(value).contains(Flags::HUGE) {
+                // Nothing mapped below this entry: skip to the next one.
+                v = (v | ((1u64 << shift) - 1)).saturating_add(1);
+                continue 'pages;
+            }
+            table = value & ADDR_MASK;
+        }
+        let e = entry(table, ((v >> 12) & 511) as usize);
+        let more = read(e) & Flags::PRESENT.0 == 0 || f(v, e);
+        v += PAGE_SIZE;
+        if !more {
+            break;
+        }
+    }
+    v.min(end)
+}
+
+/// Make the page behind `e` (page `virt` of the space rooted at `root`)
+/// privately writable if it is COW, and flush the old translation on every
+/// CPU that has the space loaded. Callers hold `LOCK`.
+fn break_cow(root: u64, e: *mut u64, virt: u64) -> Result<(), MapError> {
     let value = read(e);
     if !Flags(value).contains(Flags::COW) {
         return Ok(());
@@ -166,7 +220,7 @@ fn break_cow(e: *mut u64, virt: u64) -> Result<(), MapError> {
         write(e, copy | flags.0);
         let _ = ref_dec(phys); // was > 1, so it can't reach 0 here
     }
-    crate::cpu::invlpg(virt);
+    crate::smp::flush_user_page(root, virt);
     Ok(())
 }
 
@@ -180,7 +234,16 @@ pub(crate) fn handle_cow_fault(addr: u64) -> bool {
     let page = addr & !(PAGE_SIZE - 1);
     let _guard = LOCK.lock();
     match walk_in(active_root(), page, false, true) {
-        Ok(e) if Flags(read(e)).contains(Flags::COW) => break_cow(e, page).is_ok(),
+        Ok(e) if Flags(read(e)).contains(Flags::COW) => break_cow(active_root(), e, page).is_ok(),
+        // Already writable: another CPU broke the COW (the kernel writing
+        // into a forked child, M9b) after this CPU cached the read-only
+        // translation. The fault is spurious: drop the stale entry, retry.
+        Ok(e)
+            if Flags(read(e)).contains(Flags::PRESENT.with(Flags::USER).with(Flags::WRITABLE)) =>
+        {
+            crate::cpu::invlpg(page);
+            true
+        }
         _ => false,
     }
 }
@@ -202,6 +265,12 @@ impl AddressSpace {
     }
 
     /// Physical address of the PML4 (for CR3).
+    /// An identity of this space: two handles name the same space exactly
+    /// when their ids are equal (threads share one, M9c).
+    pub fn id(&self) -> u64 {
+        self.root()
+    }
+
     pub(crate) fn root(&self) -> u64 {
         self.inner.root
     }
@@ -264,7 +333,7 @@ impl AddressSpace {
                 return Err(MapError::Denied);
             }
             if access.is_write() {
-                break_cow(e, page)?;
+                break_cow(self.inner.root, e, page)?;
             }
             let phys = read(e) & ADDR_MASK;
             f(
@@ -337,10 +406,160 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Unmap every page in `[start, end)` (page-aligned; absent pages are
+    /// skipped) and release their frames. Returns the pages unmapped.
+    ///
+    /// Works in batches: clear up to 256 entries under the page-table lock,
+    /// flush every CPU's TLB with the lock released, then free the frames,
+    /// so no CPU can translate to a frame after it is free.
+    pub fn unmap_range(&self, start: u64, end: u64) -> Result<usize, MapError> {
+        check_user_page(start)?;
+        if !end.is_multiple_of(PAGE_SIZE) || end > USER_END || end < start {
+            return Err(MapError::BadAddress);
+        }
+        let mut total = 0;
+        let mut at = start;
+        while at < end {
+            let mut batch = [0u64; 256];
+            let mut n = 0;
+            {
+                let _guard = LOCK.lock();
+                at = for_each_leaf_in(self.inner.root, at, end, |_, e| {
+                    if let Some(slot) = batch.get_mut(n) {
+                        *slot = read(e) & ADDR_MASK;
+                        write(e, 0);
+                        n += 1;
+                    }
+                    n < batch.len()
+                });
+            }
+            if n == 0 {
+                continue;
+            }
+            crate::smp::flush_user_all(self.inner.root);
+            for &phys in batch.get(..n).unwrap_or(&[]) {
+                if ref_dec(phys) == Ok(0) {
+                    let _ = free_frames(phys, 1);
+                }
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+
+    /// Change the protection of every present page in `[start, end)`.
+    /// `None` makes them inaccessible to user mode (`PROT_NONE`) while
+    /// keeping their contents. A shared (COW) page made writable stays COW,
+    /// so the first write still copies it. Returns the pages changed.
+    pub fn protect_range(
+        &self,
+        start: u64,
+        end: u64,
+        perms: Option<UserPerms>,
+    ) -> Result<usize, MapError> {
+        check_user_page(start)?;
+        if !end.is_multiple_of(PAGE_SIZE) || end > USER_END || end < start {
+            return Err(MapError::BadAddress);
+        }
+        let mut n = 0;
+        {
+            let _guard = LOCK.lock();
+            let _ = for_each_leaf_in(self.inner.root, start, end, |_, e| {
+                let value = read(e);
+                let phys = value & ADDR_MASK;
+                let shared = Flags(value).contains(Flags::COW) || refcount(phys).unwrap_or(0) > 1;
+                let flags = match perms {
+                    None => Flags::PRESENT.with(Flags::NO_EXECUTE),
+                    Some(p) => {
+                        let mut f = UserPerms { write: false, ..p }.flags();
+                        if p.write {
+                            f = f.with(if shared { Flags::COW } else { Flags::WRITABLE });
+                        }
+                        f
+                    }
+                };
+                write(e, phys | flags.0);
+                n += 1;
+                true
+            });
+        }
+        if n > 0 {
+            crate::smp::flush_user_all(self.inner.root);
+        }
+        Ok(n)
+    }
+
     /// Physical frame behind user address `virt`.
     pub fn translate(&self, virt: u64) -> Option<u64> {
         let _guard = LOCK.lock();
         translate_in(self.inner.root, virt)
+    }
+
+    /// A digest of everything user code can observe in this space: every
+    /// mapped page's address, its user permissions (a COW page counts as
+    /// writable, which it is to the user) and its bytes. Two spaces with the
+    /// same digest look the same to a program; physical frames and COW
+    /// sharing do not enter it. Also returns the number of mapped pages.
+    pub fn digest(&self) -> (u64, usize) {
+        let mut h = Hasher::new();
+        let mut pages = 0;
+        let _guard = LOCK.lock();
+        let _ = for_each_user_leaf(self.inner.root, |virt, e| {
+            let value = read(e);
+            let f = Flags(value);
+            let writable = f.contains(Flags::WRITABLE) || f.contains(Flags::COW);
+            let exec = !f.contains(Flags::NO_EXECUTE);
+            h.word(virt | u64::from(writable) << 1 | u64::from(exec));
+            let frame = phys_to_virt(value & ADDR_MASK) as *const u64;
+            for i in 0..(PAGE_SIZE as usize / 8) {
+                // SAFETY: `frame` is a live user frame mapped by this space,
+                // reached through the HHDM. The page-table lock is held, so
+                // it can't be freed or remapped while we read it, and
+                // `i < 512` keeps the read inside the 4 KiB frame.
+                h.word(unsafe { frame.wrapping_add(i).read() });
+            }
+            pages += 1;
+            Ok(())
+        });
+        (h.finish(), pages)
+    }
+
+    /// The physical frames this space maps, in address order (for undo's
+    /// per-step memory accounting: a frame shared with another space is
+    /// counted once).
+    pub fn frames(&self) -> alloc::vec::Vec<u64> {
+        let mut out = alloc::vec::Vec::new();
+        let _guard = LOCK.lock();
+        let _ = for_each_user_leaf(self.inner.root, |_, e| {
+            out.try_reserve(1).map_err(|_| MapError::OutOfFrames)?;
+            out.push(read(e) & ADDR_MASK);
+            Ok(())
+        });
+        out
+    }
+
+    /// Zero every frame that only this space maps (refcount 1), so its
+    /// contents do not outlive it in free memory. Undo calls this before
+    /// dropping a checkpoint: old secrets are wiped, not just freed. Frames
+    /// shared with another space are left alone. Returns the frames wiped.
+    pub fn wipe_unshared(&self) -> usize {
+        let mut n = 0;
+        let _guard = LOCK.lock();
+        let _ = for_each_user_leaf(self.inner.root, |_, e| {
+            let phys = read(e) & ADDR_MASK;
+            if refcount(phys) == Ok(1) {
+                // SAFETY: `phys` is a user frame mapped only by this space
+                // (refcount 1, stable under the page-table lock), reached
+                // through the HHDM; zeroing its 4 KiB changes nothing any
+                // other space can see.
+                unsafe {
+                    core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, PAGE_SIZE as usize)
+                };
+                n += 1;
+            }
+            Ok(())
+        });
+        n
     }
 
     /// A copy-on-write snapshot of every user mapping.
@@ -368,10 +587,9 @@ impl AddressSpace {
                 Ok(())
             })?;
         }
-        if self.is_active() {
-            // Parent mappings lost write permission: flush the whole TLB.
-            crate::cpu::reload_cr3();
-        }
+        // Parent mappings lost write permission: flush them on every CPU
+        // that has this space loaded.
+        crate::smp::flush_user_all(self.inner.root);
         Ok(child)
     }
 }

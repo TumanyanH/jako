@@ -3,6 +3,13 @@
 //!
 //! Accepts only static x86_64 executables (`ET_EXEC`). The kernel maps the
 //! resulting segments; this module only validates and describes them.
+//!
+//! # Brands (ADR-0034)
+//! A native Jako program carries an ELF note named `Jako` (type 1) in a
+//! `PT_NOTE` segment; the user-space linker script emits it. Every other
+//! executable is a Linux program and runs under the Linux personality.
+//! This is how FreeBSD tells its own binaries from Linux ones.
+//!
 //! Rejected inputs:
 //! - segments that overlap the kernel half or wrap around;
 //! - `filesz > memsz`;
@@ -12,6 +19,13 @@
 use alloc::vec::Vec;
 
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+const PT_PHDR: u32 = 6;
+/// Name of the note that brands a native Jako executable.
+pub const JAKO_NOTE_NAME: &[u8] = b"Jako";
+/// Type of that note.
+pub const JAKO_NOTE_TYPE: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -32,6 +46,17 @@ pub enum ElfError {
     BadEntry,
     /// No loadable segments, or more than the kernel accepts.
     SegmentCount,
+    /// Dynamically linked (`PT_INTERP`): needs `ld.so` (M9b).
+    Dynamic,
+}
+
+/// Which ABI an executable is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Brand {
+    /// A native Jako program (it carries the `Jako` note).
+    Jako,
+    /// Anything else: a Linux x86_64 program.
+    Linux,
 }
 
 /// Access rights of a segment.
@@ -65,6 +90,37 @@ pub struct Elf<'a> {
     pub entry: u64,
     /// Loadable segments, in file order.
     pub segments: Vec<Segment<'a>>,
+    /// The ABI it is built for.
+    pub brand: Brand,
+    /// Where the program headers are in memory (`AT_PHDR`), if a loaded
+    /// segment covers them.
+    pub phdr: Option<u64>,
+    /// Size of one program header (`AT_PHENT`).
+    pub phent: u16,
+    /// Number of program headers (`AT_PHNUM`).
+    pub phnum: u16,
+}
+
+/// Whether the notes in `data` include the Jako brand.
+fn has_jako_note(mut data: &[u8]) -> bool {
+    while data.len() >= 12 {
+        let (Ok(namesz), Ok(descsz), Ok(kind)) =
+            (u32_at(data, 0), u32_at(data, 4), u32_at(data, 8))
+        else {
+            return false;
+        };
+        let name_end = 12 + (namesz as usize).next_multiple_of(4);
+        let end = name_end.saturating_add((descsz as usize).next_multiple_of(4));
+        let name = data.get(12..12 + namesz as usize).unwrap_or(&[]);
+        if kind == JAKO_NOTE_TYPE && name.strip_suffix(b"\0") == Some(JAKO_NOTE_NAME) {
+            return true;
+        }
+        match data.get(end..) {
+            Some(rest) if end > 0 => data = rest,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn u16_at(b: &[u8], at: usize) -> Result<u16, ElfError> {
@@ -109,12 +165,35 @@ pub fn parse(image: &[u8], user_end: u64) -> Result<Elf<'_>, ElfError> {
     }
 
     let mut segments = Vec::new();
+    let mut brand = Brand::Linux;
+    let mut phdr = None;
+    // (file offset, vaddr, filesz) of each PT_LOAD, to place the headers.
+    let mut loads: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..phnum {
         let ph = phoff
             .checked_add(i.checked_mul(phentsize).ok_or(ElfError::Truncated)?)
             .ok_or(ElfError::Truncated)?;
-        if u32_at(image, ph)? != PT_LOAD {
-            continue;
+        match u32_at(image, ph)? {
+            PT_LOAD => {}
+            PT_INTERP => return Err(ElfError::Dynamic),
+            PT_PHDR => {
+                phdr = Some(u64_at(image, ph + 16)?);
+                continue;
+            }
+            PT_NOTE => {
+                let off =
+                    usize::try_from(u64_at(image, ph + 8)?).map_err(|_| ElfError::Truncated)?;
+                let len =
+                    usize::try_from(u64_at(image, ph + 32)?).map_err(|_| ElfError::Truncated)?;
+                let notes = image
+                    .get(off..off.checked_add(len).ok_or(ElfError::Truncated)?)
+                    .ok_or(ElfError::Truncated)?;
+                if has_jako_note(notes) {
+                    brand = Brand::Jako;
+                }
+                continue;
+            }
+            _ => continue,
         }
         let flags = u32_at(image, ph + 4)?;
         let offset = usize::try_from(u64_at(image, ph + 8)?).map_err(|_| ElfError::Truncated)?;
@@ -136,6 +215,7 @@ pub fn parse(image: &[u8], user_end: u64) -> Result<Elf<'_>, ElfError> {
         if memsz == 0 {
             continue;
         }
+        loads.push((offset, vaddr, filesz));
         segments.push(Segment {
             vaddr,
             memsz,
@@ -163,7 +243,21 @@ pub fn parse(image: &[u8], user_end: u64) -> Result<Elf<'_>, ElfError> {
     {
         return Err(ElfError::BadEntry);
     }
-    Ok(Elf { entry, segments })
+    let headers_end = phoff.saturating_add(phnum.saturating_mul(phentsize));
+    let phdr = phdr.or_else(|| {
+        loads
+            .iter()
+            .find(|&&(off, _, filesz)| off <= phoff && headers_end <= off + filesz)
+            .map(|&(off, vaddr, _)| vaddr + (phoff - off) as u64)
+    });
+    Ok(Elf {
+        entry,
+        segments,
+        brand,
+        phdr,
+        phent: phentsize as u16,
+        phnum: phnum as u16,
+    })
 }
 
 #[cfg(test)]
@@ -252,5 +346,41 @@ mod tests {
         let mut big = image(0x40_0000, &[(PF_R | PF_X, 0x40_0000, &[0x90], 1)]);
         big[64 + 32..64 + 40].copy_from_slice(&u64::MAX.to_le_bytes()); // filesz overflow
         assert!(parse(&big, USER_END).is_err());
+    }
+
+    #[test]
+    fn brands_program_headers_and_interp() {
+        let mut note = vec![];
+        for w in [5u32, 4, JAKO_NOTE_TYPE] {
+            note.extend_from_slice(&w.to_le_bytes());
+        }
+        note.extend_from_slice(b"Jako\0\0\0\0");
+        note.extend_from_slice(&1u32.to_le_bytes());
+        let segs: &[(u32, u64, &[u8], u64)] = &[
+            (PF_R | PF_X, 0x40_0000, &[0x90; 16], 16),
+            (PF_R, 0x40_1000, &note, note.len() as u64),
+        ];
+        // The second header becomes the note.
+        let mut branded = image(0x40_0000, segs);
+        branded[64 + 56..64 + 60].copy_from_slice(&PT_NOTE.to_le_bytes());
+        let elf = parse(&branded, USER_END).unwrap();
+        assert_eq!(elf.brand, Brand::Jako);
+        assert_eq!(elf.segments.len(), 1);
+        assert_eq!((elf.phent, elf.phnum), (56, 2));
+
+        // Unbranded: Linux. Headers outside every segment: no AT_PHDR.
+        let mut plain = image(0x40_0000, &segs[..1]);
+        assert_eq!(parse(&plain, USER_END).unwrap().brand, Brand::Linux);
+        assert_eq!(parse(&plain, USER_END).unwrap().phdr, None);
+        // A first segment that maps the file from offset 0 covers them.
+        let len = plain.len() as u64;
+        plain[64 + 8..64 + 16].copy_from_slice(&0u64.to_le_bytes());
+        plain[64 + 32..64 + 40].copy_from_slice(&len.to_le_bytes());
+        plain[64 + 40..64 + 48].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(parse(&plain, USER_END).unwrap().phdr, Some(0x40_0040));
+
+        let mut dynamic = image(0x40_0000, segs);
+        dynamic[64 + 56..64 + 60].copy_from_slice(&PT_INTERP.to_le_bytes());
+        assert_eq!(parse(&dynamic, USER_END), Err(ElfError::Dynamic));
     }
 }

@@ -7,8 +7,9 @@
 use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::request::{
-    BootloaderInfoRequest, FirmwareTypeRequest, HhdmRequest, MemoryMapRequest, ModuleRequest,
-    RequestsEndMarker, RequestsStartMarker, StackSizeRequest,
+    BootloaderInfoRequest, ExecutableCmdlineRequest, ExecutableFileRequest, FirmwareTypeRequest,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
+    RequestsStartMarker, RsdpRequest, StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -46,6 +47,27 @@ static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 static MODULES: ModuleRequest = ModuleRequest::new();
+
+/// The kernel's own file (M13b: the installer copies it).
+#[used]
+#[unsafe(link_section = ".requests")]
+static EXECUTABLE: ExecutableFileRequest = ExecutableFileRequest::new();
+
+/// The kernel command line (`cmdline:` in `limine.conf`).
+#[used]
+#[unsafe(link_section = ".requests")]
+static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
+
+/// Other CPUs: Limine parks them until `smp::start_aps` writes their
+/// `goto_address`.
+#[used]
+#[unsafe(link_section = ".requests")]
+static MP: MpRequest = MpRequest::new().with_flags(limine::mp::RequestFlags::X2APIC);
+
+/// The ACPI root pointer (U2: the MADT for the I/O APIC).
+#[used]
+#[unsafe(link_section = ".requests")]
+static RSDP: RsdpRequest = RsdpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -88,7 +110,8 @@ fn fatal(message: core::fmt::Arguments<'_>) -> ! {
 /// Order matters:
 /// 1. console;
 /// 2. protocol check;
-/// 3. CPU tables (GDT/TSS, IDT), so faults are reported from here on;
+/// 3. per-CPU data and CPU tables (GS base, GDT/TSS, IDT), so faults are
+///    reported from here on;
 /// 4. legacy PIC off;
 /// 5. memory (frames, refcounts, heap, NX, shared kernel half);
 /// 6. `syscall` and the boot thread;
@@ -107,7 +130,7 @@ pub fn init() -> BootInfo {
         ));
     }
 
-    crate::gdt::init();
+    crate::percpu::init(0, mp_bsp_lapic_id().unwrap_or(0));
     crate::trap::init();
     crate::pic::disable();
 
@@ -129,12 +152,15 @@ pub fn init() -> BootInfo {
         ));
     }
     crate::syscall::init();
+    crate::fpu::init_cpu();
     crate::task::init();
 
     if let Err(e) = crate::apic::init() {
         fatal(format_args!("mapping the local APIC failed: {e:?}"));
     }
     crate::timer::init();
+    crate::smp::bsp_online();
+    crate::fb::init();
 
     let firmware = match FIRMWARE_TYPE.get_response().map(|r| r.firmware_type()) {
         Some(FirmwareType::X86_BIOS) => Firmware::Bios,
@@ -162,6 +188,15 @@ pub struct BootModule {
     pub data: &'static [u8],
 }
 
+/// The kernel's ELF file as the boot loader read it.
+pub fn kernel_file() -> Option<&'static [u8]> {
+    let file = EXECUTABLE.get_response()?.file();
+    let len = usize::try_from(file.size()).ok()?;
+    // SAFETY: as for modules (see `module`): Limine loaded the file at
+    // `addr` with `size` bytes, in memory nothing hands out or writes.
+    Some(unsafe { core::slice::from_raw_parts(file.addr().cast_const(), len) })
+}
+
 /// Find a boot module whose path ends with `suffix`.
 pub fn module(suffix: &str) -> Option<BootModule> {
     let response = MODULES.get_response()?;
@@ -178,4 +213,30 @@ pub fn module(suffix: &str) -> Option<BootModule> {
         let data = unsafe { core::slice::from_raw_parts(file.addr().cast_const(), len) };
         Some(BootModule { path, data })
     })
+}
+
+/// The CPUs Limine found (including the bootstrap CPU), if it answered.
+pub(crate) fn mp_cpus() -> Option<&'static [&'static limine::mp::Cpu]> {
+    MP.get_response().map(|r| r.cpus())
+}
+
+/// The bootstrap CPU's APIC id, if Limine answered the MP request.
+pub(crate) fn mp_bsp_lapic_id() -> Option<u32> {
+    MP.get_response().map(|r| r.bsp_lapic_id())
+}
+
+/// The physical address of the ACPI RSDP (base revision 3 gives a
+/// physical address), if the firmware has ACPI.
+pub fn rsdp() -> Option<u64> {
+    RSDP.get_response()
+        .map(|r| r.address() as u64)
+        .filter(|&a| a != 0)
+}
+
+/// The kernel command line, or `""` if there is none or it is not UTF-8.
+pub fn cmdline() -> &'static str {
+    CMDLINE
+        .get_response()
+        .and_then(|r| r.cmdline().to_str().ok())
+        .unwrap_or("")
 }

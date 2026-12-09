@@ -61,10 +61,29 @@ impl Platform for Jako {
     fn random(&mut self, buf: &mut [u8]) -> Result<(), Errno> {
         sys::random(buf)
     }
+    fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), Errno> {
+        sys::unlink(dir, path)
+    }
+    fn sleep_ns(&mut self, ns: u64) -> Result<(), Errno> {
+        sys::sleep(ns)
+    }
+    fn input_read(&mut self) -> Result<u16, Errno> {
+        sys::input_read()
+    }
+    fn mark(&mut self, kind: u64, value: u64) -> Result<(), Errno> {
+        sys::mark(kind, value)
+    }
 }
 
+/// Read a module. A program path is looked up in the namespace, then in
+/// the OS image (`/os`, M10), so `/bin/hello.wasm` names the shipped one.
 fn read_file(path: &str) -> Result<Vec<u8>, Errno> {
-    let h = sys::open(handles::ROOT, path, 0)?;
+    let h = match sys::open(handles::ROOT, path, 0) {
+        Err(Errno::NoEnt) if path.starts_with('/') => {
+            sys::open(handles::ROOT, &alloc::format!("/os{path}"), 0)?
+        }
+        r => r?,
+    };
     let size = usize::try_from(sys::fstat(h)?.size).map_err(|_| Errno::NoMem)?;
     let mut data = Vec::new();
     data.try_reserve_exact(size).map_err(|_| Errno::NoMem)?;

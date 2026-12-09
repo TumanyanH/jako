@@ -6,8 +6,9 @@
 //! empty) level-3 tables. A new address space copies those entries once, and
 //! later kernel mappings show up in every space automatically.
 //!
-//! All page-table modification goes through one global lock. That is enough
-//! for a single CPU; SMP will need per-space locks and TLB shootdowns.
+//! All page-table modification goes through one global lock, which is
+//! correct on SMP but coarse. Every change that removes or restricts a
+//! translation is followed by a TLB shootdown (`smp::flush_*`).
 
 use super::{alloc_zeroed_frame, free_frames, phys_to_virt};
 use crate::sync::IrqSpinLock;
@@ -79,6 +80,15 @@ pub enum MapError {
 pub(crate) static LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 /// Physical address of the kernel's own PML4 (the one Limine built).
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+/// Page-table frames allocated for kernel-half mappings. They are shared
+/// by every space and never freed.
+static KERNEL_TABLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Frames used by kernel-half page tables allocated since boot (they are
+/// kept for good, so frame-accounting tests subtract them).
+pub fn kernel_table_frames() -> u64 {
+    KERNEL_TABLE_FRAMES.load(Ordering::Relaxed)
+}
 
 /// Enable no-execute support (EFER.NXE) and remember the kernel root.
 pub(crate) fn init() {
@@ -89,6 +99,20 @@ pub(crate) fn init() {
         unsafe { crate::cpu::write_msr(crate::cpu::Msr::Efer, efer | EFER_NXE) };
     }
     KERNEL_ROOT.store(crate::cpu::read_cr3() & ADDR_MASK, Ordering::Relaxed);
+    crate::smp::publish_root(kernel_root());
+}
+
+/// Enable NXE on the calling AP and switch it to the kernel page tables.
+pub(crate) fn init_cpu() {
+    let efer = crate::cpu::read_msr(crate::cpu::Msr::Efer);
+    if efer & EFER_NXE == 0 {
+        // SAFETY: as in `init`: setting NXE only makes the NX bit meaningful.
+        unsafe { crate::cpu::write_msr(crate::cpu::Msr::Efer, efer | EFER_NXE) };
+    }
+    crate::smp::publish_root(kernel_root());
+    // SAFETY: the kernel root maps the whole kernel half, including this
+    // code and the AP's stack (Limine maps it in the HHDM / kernel image).
+    unsafe { crate::cpu::write_cr3(kernel_root()) };
 }
 
 /// Physical address of the kernel PML4.
@@ -162,6 +186,9 @@ pub(crate) fn walk_in(
                 return Err(MapError::NotMapped);
             }
             let new = alloc_zeroed_frame().ok_or(MapError::OutOfFrames)?;
+            if virt >= KERNEL_HALF {
+                KERNEL_TABLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+            }
             // Intermediate entries are permissive; leaf entries restrict access.
             let mut flags = Flags::PRESENT.with(Flags::WRITABLE);
             if user {
@@ -212,7 +239,7 @@ pub fn unmap_4k(virt: u64) -> Result<u64, MapError> {
         return Err(MapError::NotMapped);
     }
     write(e, 0);
-    crate::cpu::invlpg(virt);
+    crate::smp::flush_kernel_page(virt);
     Ok(old & ADDR_MASK)
 }
 

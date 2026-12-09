@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# M5 analyzer baseline (ROADMAP M5), checked by crates/jako-analyzer/tests/corpus.rs.
+# A change may raise these numbers but never lower them.
+#
+#   path_recall_bp  labelled true paths in the WAT fixtures that the analyzer
+#                   recovers as exact slices, in basis points (1/100 %)
+#
+# Regenerate with
+#   JAKO_PRINT_BASELINE=1 cargo test -p jako-analyzer --test corpus -- --nocapture
+path_recall_bp = 7727

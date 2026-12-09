@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "jako-ui"
+description = "The Jako toolkit (U3): widget trees, their wire form, layout, rendering through jako-theme, and hit-testing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+publish = false
+
+[dependencies]
+jako-theme = { path = "../jako-theme" }
+
+[lints]
+workspace = true

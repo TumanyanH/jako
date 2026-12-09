@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name = "Jako Light"
+
+[color]
+desktop = "#dfe6ee"
+desktop-2 = "#b9c6d6"
+bar = "#f7f9fb"
+bar-text = "#26303c"
+surface = "#ffffff"
+text = "#1d2430"
+accent = "#2f5fc4"
+accent-text = "#ffffff"
+title = "#e3e8ef"
+title-text = "#4a5565"
+border = "#c4ccd7"
+button = "#e3e8ef"
+button-text = "#1d2430"
+field = "#f4f6f9"
+field-focus = "#2f5fc4"
+
+[size]
+bar = 28
+pad = 10
+title = 26
+inset = 8
+border = 1
+font-ui = 15
+font-mono = 15
+
+[slots]
+"font/ui" = "../../fonts/noto/NotoSans-Regular.ttf"
+"font/mono" = "../../fonts/noto/NotoSansMono-Regular.ttf"

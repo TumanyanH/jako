@@ -32,7 +32,7 @@ use wasmi::{
     Config, Engine, ExternType, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode,
 };
 
-pub use wasi::{WASI_MODULE, wasi_errno};
+pub use wasi::{JAKO_MODULE, WASI_MODULE, wasi_errno};
 
 /// System services a WASI module may use. Each method mirrors one Jako
 /// syscall (see `docs/SYSCALLS.md`).
@@ -61,6 +61,22 @@ pub trait Platform {
     fn clock_ns(&mut self, clock: ClockId) -> Result<u64, Errno>;
     /// `sys::RANDOM`
     fn random(&mut self, buf: &mut [u8]) -> Result<(), Errno>;
+    /// `sys::UNLINK`
+    fn unlink(&mut self, _dir: Handle, _path: &str) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+    /// `sys::SLEEP`
+    fn sleep_ns(&mut self, _ns: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
+    /// `sys::INPUT_READ`
+    fn input_read(&mut self) -> Result<u16, Errno> {
+        Err(Errno::NoSys)
+    }
+    /// `sys::MARK`
+    fn mark(&mut self, _kind: u64, _value: u64) -> Result<(), Errno> {
+        Err(Errno::NoSys)
+    }
 }
 
 /// How a run ended.
@@ -164,7 +180,11 @@ fn instantiate_and_run<P: Platform + 'static>(
     let module = Module::new(engine, wasm).map_err(|e| RunError::Invalid(display(&e)))?;
     let mut linker = Linker::<Host<P>>::new(engine);
     wasi::add_to_linker(&mut linker).map_err(|e| RunError::Link(display(&e)))?;
+    wasi::add_jako_to_linker(&mut linker).map_err(|e| RunError::Link(display(&e)))?;
     for import in module.imports() {
+        if import.module() == JAKO_MODULE && wasi::JAKO_IMPLEMENTED.contains(&import.name()) {
+            continue;
+        }
         if import.module() != WASI_MODULE {
             let mut what = String::from(import.module());
             what.push_str("::");

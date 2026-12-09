@@ -18,7 +18,11 @@ use jako_fs::{Fs, Ino};
 struct Mock {
     fs: Fs<'static>,
     console: Vec<u8>,
-    open: Vec<Option<(Ino, u64)>>, // index = handle; 0 is the console, 1 the root
+    open: Vec<Option<(Ino, u64)>>, // index = handle; 0 is the console, 1 the root, 2 (tmp) unused
+    slept: Vec<u64>,
+    unlinked: Vec<(Handle, String)>,
+    keys: Vec<u16>,
+    marks: Vec<(u64, u64)>,
 }
 
 impl Mock {
@@ -32,7 +36,11 @@ impl Mock {
         Self {
             fs: Fs::from_tar(archive).unwrap(),
             console: Vec::new(),
-            open: vec![None, Some((Ino::ROOT, 0))],
+            open: vec![None, Some((Ino::ROOT, 0)), None],
+            slept: Vec::new(),
+            unlinked: Vec::new(),
+            keys: Vec::new(),
+            marks: Vec::new(),
         }
     }
 
@@ -45,6 +53,25 @@ impl Mock {
 }
 
 impl Platform for Mock {
+    fn input_read(&mut self) -> Result<u16, Errno> {
+        if self.keys.is_empty() {
+            Err(Errno::NoEnt)
+        } else {
+            Ok(self.keys.remove(0))
+        }
+    }
+    fn mark(&mut self, kind: u64, value: u64) -> Result<(), Errno> {
+        self.marks.push((kind, value));
+        Ok(())
+    }
+    fn sleep_ns(&mut self, ns: u64) -> Result<(), Errno> {
+        self.slept.push(ns);
+        Ok(())
+    }
+    fn unlink(&mut self, dir: Handle, path: &str) -> Result<(), Errno> {
+        self.unlinked.push((dir, path.to_string()));
+        Ok(())
+    }
     fn write(&mut self, h: Handle, data: &[u8]) -> Result<usize, Errno> {
         if h != handles::CONSOLE {
             return Err(Errno::Perm);
@@ -251,10 +278,10 @@ fn traps_are_reported() {
 fn unknown_wasi_functions_return_enosys() {
     let wasm = wat::parse_str(
         r#"(module
-             (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+             (import "wasi_snapshot_preview1" "sock_accept" (func $accept (param i32 i32 i32) (result i32)))
              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
              (memory (export "memory") 1)
-             (func (export "_start") (call $exit (call $poll (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))))"#,
+             (func (export "_start") (call $exit (call $accept (i32.const 0) (i32.const 0) (i32.const 0)))))"#,
     )
     .unwrap();
     assert_eq!(
@@ -380,4 +407,81 @@ fn real_std_apps_when_built() {
         Mock::new(),
     );
     assert_eq!(r, Ok(Outcome::OutOfFuel));
+}
+
+#[test]
+fn poll_oneoff_sleeps_for_the_earliest_clock() {
+    // Two relative clock subscriptions (5 ms and 9 ms): sleep 5 ms, report one event.
+    let wasm = wat::parse_str(
+        r#"(module
+             (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+             (memory (export "memory") 1)
+             (func (export "_start")
+               (i64.store (i32.const 0) (i64.const 0xAA))        ;; userdata
+               (i32.store8 (i32.const 8) (i32.const 0))          ;; clock
+               (i32.store (i32.const 16) (i32.const 1))          ;; monotonic
+               (i64.store (i32.const 24) (i64.const 5000000))
+               (i64.store (i32.const 48) (i64.const 0xBB))
+               (i32.store8 (i32.const 56) (i32.const 0))
+               (i32.store (i32.const 64) (i32.const 1))
+               (i64.store (i32.const 72) (i64.const 9000000))
+               (if (call $poll (i32.const 0) (i32.const 200) (i32.const 2) (i32.const 400))
+                 (then unreachable))
+               (if (i32.ne (i32.load (i32.const 400)) (i32.const 1)) (then unreachable))
+               (if (i64.ne (i64.load (i32.const 200)) (i64.const 0xAA)) (then unreachable))
+               (if (i32.load16_u (i32.const 208)) (then unreachable))))"#,
+    )
+    .unwrap();
+    let (r, mock) = run(&wasm, vec![], &Limits::default(), Mock::new());
+    assert_eq!(r, Ok(Outcome::Exited(0)));
+    assert_eq!(mock.slept, vec![5_000_000]);
+}
+
+#[test]
+fn path_unlink_file_goes_to_the_platform() {
+    let wasm = wat::parse_str(
+        r#"(module
+             (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+             (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+             (memory (export "memory") 1)
+             (data (i32.const 16) "a.txt")
+             (func (export "_start") (call $exit (call $unlink (i32.const 4) (i32.const 16) (i32.const 5)))))"#,
+    )
+    .unwrap();
+    let (r, mock) = run(&wasm, vec![], &Limits::default(), Mock::new());
+    assert_eq!(r, Ok(Outcome::Exited(0)));
+    assert_eq!(mock.unlinked, vec![(handles::TMP, "a.txt".to_string())]);
+}
+
+#[test]
+fn jako_input_and_marks() {
+    // Mark each key (code + 100) until the script ends (-1).
+    let wasm = wat::parse_str(
+        r#"(module
+             (import "jako" "input_read" (func $read (result i32)))
+             (import "jako" "mark" (func $mark (param i32 i64) (result i32)))
+             (memory (export "memory") 1)
+             (func (export "_start") (local $k i32)
+               (block $done
+                 (loop $l
+                   (local.set $k (call $read))
+                   (br_if $done (i32.lt_s (local.get $k) (i32.const 0)))
+                   (drop (call $mark (i32.const 0) (i64.extend_i32_s (i32.add (local.get $k) (i32.const 100)))))
+                   (br $l)))))"#,
+    )
+    .unwrap();
+    let mut mock = Mock::new();
+    mock.keys = vec![3, 1, 4];
+    let (r, mock) = run(&wasm, vec![], &Limits::default(), mock);
+    assert_eq!(r, Ok(Outcome::Exited(0)));
+    assert_eq!(mock.marks, vec![(0, 103), (0, 101), (0, 104)]);
+    // Other names in the jako module are still rejected.
+    let bad = wat::parse_str(
+        r#"(module (import "jako" "launch_missiles" (func)) (func (export "_start")))"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        run(&bad, vec![], &Limits::default(), Mock::new()).0,
+        Err(RunError::UnsupportedImport(_))
+    ));
 }

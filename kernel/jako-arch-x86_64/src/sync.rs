@@ -37,7 +37,9 @@ impl<T> IrqSpinLock<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Answers cross-CPU calls (TLB shootdowns) while spinning with
+            // interrupts disabled; see `smp`.
+            crate::smp::relax();
         }
         IrqSpinLockGuard {
             lock: self,
@@ -60,7 +62,7 @@ impl<T> IrqSpinLock<T> {
                     were_enabled,
                 });
             }
-            core::hint::spin_loop();
+            crate::smp::relax();
         }
         if were_enabled {
             crate::cpu::enable_interrupts();
@@ -123,5 +125,79 @@ impl<T> BootCell<T> {
 
     pub(crate) fn as_ptr(&self) -> *mut T {
         self.0.get()
+    }
+}
+
+/// A value set at most once, then read lock-free from any CPU.
+pub struct Once<T> {
+    state: core::sync::atomic::AtomicU8,
+    value: UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+
+const ONCE_EMPTY: u8 = 0;
+const ONCE_WRITING: u8 = 1;
+const ONCE_SET: u8 = 2;
+
+// SAFETY: the value is written exactly once, by the caller that wins the
+// EMPTY -> WRITING transition, and published with a Release store of SET.
+// Readers only access it after an Acquire load observes SET, and never
+// mutably.
+unsafe impl<T: Send + Sync> Sync for Once<T> {}
+
+impl<T> Once<T> {
+    /// An empty cell.
+    pub const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(ONCE_EMPTY),
+            value: UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+
+    /// Store `value` if the cell is empty. Returns whether it was stored.
+    pub fn set(&self, value: T) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                ONCE_EMPTY,
+                ONCE_WRITING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: winning the EMPTY -> WRITING transition makes this the only
+        // writer, and no reader accesses the value before it sees SET.
+        unsafe { (*self.value.get()).write(value) };
+        self.state.store(ONCE_SET, Ordering::Release);
+        true
+    }
+
+    /// The value, if it has been set.
+    pub fn get(&self) -> Option<&T> {
+        if self.state.load(Ordering::Acquire) != ONCE_SET {
+            return None;
+        }
+        // SAFETY: SET is stored only after the value was fully written
+        // (Release/Acquire), and it is never written again, so a shared
+        // reference to the cell is valid for as long as `self` is.
+        let cell = unsafe { &*self.value.get() };
+        // SAFETY: as above, the value is initialized.
+        Some(unsafe { cell.assume_init_ref() })
+    }
+}
+
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> core::fmt::Debug for Once<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Once")
+            .field("set", &(self.state.load(Ordering::Relaxed) == ONCE_SET))
+            .finish()
     }
 }

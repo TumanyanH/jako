@@ -45,6 +45,68 @@ pub mod sys {
     /// `args(ptr, len) -> total_len`. Copy the process's argument string
     /// (space-separated, UTF-8) into the buffer; returns its full length.
     pub const ARGS: u64 = 14;
+    /// `unlink(dir, path_ptr, path_len) -> 0`: remove a file or an empty
+    /// directory. Needs `READ | WRITE` on `dir`.
+    pub const UNLINK: u64 = 15;
+    /// `sleep(ns) -> 0`: block for at least `ns` nanoseconds (rounded up to
+    /// the 1 ms scheduler tick).
+    pub const SLEEP: u64 = 16;
+    /// `spec_counters(out_ptr) -> 0`: the caller's coarse abort counters
+    /// (ADR-0026), four u64: stale, mismatch, budget, policy.
+    pub const SPEC_COUNTERS: u64 = 17;
+    /// `input_read() -> code`: block until the scripted keyboard releases
+    /// the next key; `NoEnt` when the session's script is done (M7).
+    pub const INPUT_READ: u64 = 18;
+    /// `mark(kind, value) -> 0`: kind 0 = the current step is rendered;
+    /// `value` is a checksum of what was rendered (M7 latency endpoint).
+    pub const MARK: u64 = 19;
+    /// `pipe_open(name_ptr, name_len) -> handle`: open the named pipe,
+    /// creating it if needed (M8). The handle has `READ | WRITE`. `read`
+    /// blocks until bytes are there; `write` is all-or-nothing and fails
+    /// with `Again` when the pipe lacks room for the whole message.
+    pub const PIPE_OPEN: u64 = 20;
+    /// `display(handle, op, a, b, c) -> value`: the screen, through a
+    /// display handle with `WRITE` ([`super::handles::DISPLAY`], given only
+    /// to the compositor). See [`super::display`] for the operations (M8c).
+    pub const DISPLAY: u64 = 21;
+    /// `undo_status(handle, out_ptr, out_len) -> len`: a one-line UTF-8
+    /// report of the undo ring: how many steps back are available, and what
+    /// the last restore could not undo. Needs the display handle (M8).
+    pub const UNDO_STATUS: u64 = 22;
+    /// `cfg_diff(root, out_ptr, out_len) -> len`: what the configuration
+    /// layer changes in `/etc` (M10), one line per path: `A` added, `M`
+    /// modified, `D` removed, a space, the path relative to `/etc`. Needs a
+    /// namespace root handle with `READ`.
+    pub const CFG_DIFF: u64 = 23;
+    /// `launch(display, app_ptr, app_len) -> window`: start desktop app
+    /// `app` (one of [`super::keys::APPS`]) in the desktop session, in a
+    /// new window; returns the window number (U4). Only the compositor can:
+    /// it needs the display handle with `WRITE`.
+    pub const LAUNCH: u64 = 24;
+    /// `pty_spawn(cmd_ptr, cmd_len, size, notify) -> master`: start the
+    /// program `cmd` names (`path args...`) in the caller's session on a
+    /// new pseudo-terminal of `size & 0xFFFF` columns and `size >> 16`
+    /// rows, and return a handle to the pty's master end, `READ | WRITE`
+    /// (U5). A native program gets the slave end as its console handle; a
+    /// Linux program gets it as descriptors 0, 1, 2 and controlling
+    /// terminal, with `TERM=xterm-256color`. Reading the master never
+    /// blocks: `Again` when nothing is waiting, 0 once the program's side
+    /// is closed. Pipe `notify` gets [`super::keys::PTY_READY`] whenever
+    /// output arrives for an empty master and when the program's side
+    /// closes, so the app can block on that pipe.
+    pub const PTY_SPAWN: u64 = 25;
+    /// `pty_size(master, size)`: the pty's window size changed (`size` as
+    /// for [`PTY_SPAWN`]); its foreground process group gets `SIGWINCH`.
+    pub const PTY_SIZE: u64 = 26;
+    /// `hw_report(out_ptr, out_len) -> len` (M13a): the hardware report,
+    /// UTF-8, one `key: value` per line (CPU, memory, firmware, ACPI,
+    /// disks, USB devices); the full length is returned.
+    pub const HW_REPORT: u64 = 27;
+    /// `install(op, disk, out_ptr, out_len) -> len` (M13b): op 0 lists the
+    /// disks, one line each; op 1 installs Jako on all of disk `disk`
+    /// (erasing it) and gives the steps, the last line `done: ...` or
+    /// `error: ...`. The full length of the text is returned.
+    pub const INSTALL: u64 = 28;
 }
 
 /// Handles every new process starts with.
@@ -54,6 +116,132 @@ pub mod handles {
     pub const CONSOLE: Handle = Handle(0);
     /// Root directory of the initial filesystem (`READ`).
     pub const ROOT: Handle = Handle(1);
+    /// The writable RAM filesystem mounted at `/tmp` (`READ | WRITE`).
+    pub const TMP: Handle = Handle(2);
+    /// The display (`WRITE`). Only the compositor gets it (M8c).
+    pub const DISPLAY: Handle = Handle(3);
+}
+
+/// `sys::DISPLAY` operations (M8c). Pixels are 32-bit `0x00RRGGBB`.
+pub mod display {
+    /// `info() -> (width << 32) | height` of the screen in pixels.
+    pub const INFO: u64 = 0;
+    /// `present(ptr, stride_px, rect)`: copy pixels from the caller's
+    /// memory to the screen rectangle `rect`. `ptr` points at the pixel
+    /// for the rectangle's top-left corner; rows are `stride_px` pixels
+    /// apart (at least the rectangle's width), or 0 to repeat one row (a
+    /// solid fill). `rect` packs `x | y << 16 | w << 32 | h << 48`.
+    pub const PRESENT: u64 = 1;
+    /// `volatile(rect)`: declare a screen rectangle whose pixels change with
+    /// time alone (a clock, the undo status). Screen comparisons skip it.
+    pub const VOLATILE: u64 = 2;
+
+    /// Pack a rectangle for [`PRESENT`] / [`VOLATILE`].
+    pub const fn rect(x: u16, y: u16, w: u16, h: u16) -> u64 {
+        x as u64 | (y as u64) << 16 | (w as u64) << 32 | (h as u64) << 48
+    }
+
+    /// Unpack a rectangle: `(x, y, w, h)`.
+    pub const fn unrect(r: u64) -> (u16, u16, u16, u16) {
+        (
+            r as u16,
+            (r >> 16) as u16,
+            (r >> 32) as u16,
+            (r >> 48) as u16,
+        )
+    }
+}
+
+/// Input events of the desktop session (M8c). The kernel writes them into
+/// the compositor's pipe [`keys::WM_PIPE`] as 4-byte records:
+/// `[keys::EVENT, 0, code lo, code hi]`.
+pub mod keys {
+    /// The name of the compositor's pipe.
+    pub const WM_PIPE: &str = "wm";
+    /// The first byte of a kernel-written event record.
+    pub const EVENT: u8 = 0xFF;
+    /// Size of an event record.
+    pub const EVENT_LEN: usize = 4;
+    /// First byte of a pointer record on the `wm` pipe (U2):
+    /// `[POINTER, buttons, dx lo, dx hi, dy lo, dy hi]`, a relative move in
+    /// pixels (`dy` grows downwards) with the buttons now held (bit 0
+    /// left, bit 1 right, bit 2 middle).
+    pub const POINTER: u8 = 0xFE;
+    /// Length of a pointer record.
+    pub const POINTER_LEN: usize = 6;
+    /// Enter.
+    pub const ENTER: u16 = 10;
+    /// Backspace.
+    pub const BACKSPACE: u16 = 8;
+    /// Tab (the compositor moves the focus).
+    pub const TAB: u16 = 9;
+    /// Escape.
+    pub const ESCAPE: u16 = 27;
+    /// Not a key: the screen must be redrawn from the compositor's state
+    /// (sent after an undo restore, ARCHITECTURE §14 rule 3).
+    pub const REDRAW: u16 = 0xF000;
+    /// Not a key: one second passed (the clock widget).
+    pub const TICK: u16 = 0xF001;
+    /// The undo hotkey (F12). The kernel consumes it; apps never see it.
+    pub const UNDO: u16 = 0xF00C;
+    /// The compositor asks a client to close its window (its close box,
+    /// U3).
+    pub const CLOSE: u16 = 0xF00D;
+    /// Switch to workspace 1..=4 (F1..F4, U3): `WORKSPACE + n - 1`.
+    pub const WORKSPACE: u16 = 0xF010;
+    /// Start app `n` of [`APPS`] (F5, F6, F7, U4, U5): `LAUNCH + n`.
+    pub const LAUNCH: u16 = 0xF020;
+    /// The apps the compositor can start: `(name, image)`.
+    pub const APPS: &[(&str, &str)] = &[
+        ("files", "/bin/jfiles"),
+        ("settings", "/bin/jsettings"),
+        ("terminal", "/bin/jterm"),
+    ];
+    /// Cursor up (U5).
+    pub const UP: u16 = 0xF030;
+    /// Cursor down.
+    pub const DOWN: u16 = 0xF031;
+    /// Cursor left.
+    pub const LEFT: u16 = 0xF032;
+    /// Cursor right.
+    pub const RIGHT: u16 = 0xF033;
+    /// Home.
+    pub const HOME: u16 = 0xF034;
+    /// End.
+    pub const END: u16 = 0xF035;
+    /// Page up.
+    pub const PAGE_UP: u16 = 0xF036;
+    /// Page down.
+    pub const PAGE_DOWN: u16 = 0xF037;
+    /// Insert.
+    pub const INSERT: u16 = 0xF038;
+    /// Delete.
+    pub const DELETE: u16 = 0xF039;
+    /// F8 to F11 (U5): `F8 + n`. F1 to F7 and F12 belong to the desktop.
+    pub const F8: u16 = 0xF040;
+    /// Not a key: the window's content area is now `cols` × `rows`
+    /// character cells (U5). Sent only to a window showing a cell grid,
+    /// followed by two more codes: `cols`, then `rows`.
+    pub const RESIZE: u16 = 0xF00E;
+    /// Not a key: the kernel tells a terminal app that its pty has output
+    /// waiting, or that the program's side closed (U5, `sys::PTY_SPAWN`).
+    pub const PTY_READY: u16 = 0xF00F;
+    /// Modifier bits a key code carries (U5): a code is a base key (a
+    /// character below 0x80, or one of the codes above) or'ed with these.
+    /// Shift is only added to keys it doesn't already change (Tab, Enter,
+    /// the cursor and editing keys).
+    pub const SHIFT: u16 = 0x0100;
+    /// Control held.
+    pub const CTRL: u16 = 0x0200;
+    /// Alt held.
+    pub const ALT: u16 = 0x0400;
+    /// All modifier bits.
+    pub const MODS: u16 = SHIFT | CTRL | ALT;
+
+    /// `code` without its modifier bits, and the bits.
+    pub const fn split(code: u16) -> (u16, u16) {
+        (code & !MODS, code & MODS)
+    }
 }
 
 /// Process exit codes with a fixed meaning.
@@ -72,12 +260,17 @@ pub mod exit {
 pub mod open_flags {
     /// The target must be a directory.
     pub const DIRECTORY: u64 = 1 << 0;
-    /// Open for writing (rejected on read-only filesystems with `ReadOnly`).
+    /// Open for writing. Needs `WRITE` on the directory handle (else
+    /// `Perm`); rejected on read-only filesystems with `ReadOnly`. The new
+    /// handle gets `READ | WRITE`.
     pub const WRITE: u64 = 1 << 1;
-    /// Create if missing (also rejected with `ReadOnly`).
+    /// Create if missing (a directory if `DIRECTORY` is also set). Implies
+    /// `WRITE` for the access check.
     pub const CREATE: u64 = 1 << 2;
-    /// Truncate (also rejected with `ReadOnly`).
+    /// Truncate to length 0. Implies `WRITE` for the access check.
     pub const TRUNCATE: u64 = 1 << 3;
+    /// With `CREATE`: fail with `Exist` if the name exists.
+    pub const EXCLUSIVE: u64 = 1 << 4;
 }
 
 /// Error codes returned (negated) by system calls.
@@ -112,10 +305,20 @@ pub enum Errno {
     NotCapable = 13,
     /// The output buffer is too small.
     Range = 14,
+    /// The name already exists.
+    Exist = 15,
+    /// The directory is not empty.
+    NotEmpty = 16,
+    /// The filesystem is full (its size or inode cap).
+    NoSpace = 17,
+    /// Try again later (a pipe has no room for the whole message).
+    Again = 18,
+    /// Too many symbolic links were followed resolving a path (M10).
+    Loop = 19,
 }
 
 impl Errno {
-    const ALL: [Errno; 14] = [
+    const ALL: [Errno; 19] = [
         Errno::NoSys,
         Errno::Inval,
         Errno::Fault,
@@ -130,6 +333,11 @@ impl Errno {
         Errno::NameTooLong,
         Errno::NotCapable,
         Errno::Range,
+        Errno::Exist,
+        Errno::NotEmpty,
+        Errno::NoSpace,
+        Errno::Again,
+        Errno::Loop,
     ];
 
     /// The value placed in `rax`: `-(errno)` as a two's-complement u64.
@@ -204,8 +412,10 @@ pub enum FileKind {
     Regular = 1,
     /// Directory.
     Directory = 2,
-    /// Character device (the console).
+    /// Character device (the console, `/dev/null`, ...).
     CharDevice = 3,
+    /// Symbolic link (M10).
+    Symlink = 4,
 }
 
 impl FileKind {
@@ -215,6 +425,7 @@ impl FileKind {
             1 => Some(Self::Regular),
             2 => Some(Self::Directory),
             3 => Some(Self::CharDevice),
+            4 => Some(Self::Symlink),
             _ => None,
         }
     }
@@ -332,6 +543,17 @@ mod tests {
         assert_eq!(Errno::NoEnt as u16, 8);
         assert_eq!(Errno::NotCapable as u16, 13);
         assert_eq!(Errno::NoEnt.to_return(), (-8i64) as u64);
+        assert_eq!(Errno::Again as u16, 18);
+    }
+
+    #[test]
+    fn display_rects_roundtrip() {
+        let r = display::rect(1, 2, 640, 480);
+        assert_eq!(display::unrect(r), (1, 2, 640, 480));
+        assert_eq!(
+            display::unrect(display::rect(u16::MAX, 0, 0, u16::MAX)),
+            (u16::MAX, 0, 0, u16::MAX)
+        );
     }
 
     #[test]

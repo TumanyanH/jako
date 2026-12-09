@@ -16,7 +16,7 @@ bench = false
 
 [features]
 # Report the result to QEMU via isa-debug-exit (used by `cargo xtask test-boot`).
-test-boot = []
+test-boot = ["dep:jako-ui", "dep:jako-settings"]
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 jako-arch-x86_64 = { path = "../jako-arch-x86_64" }
@@ -25,7 +25,15 @@ jako-arch-x86_64 = { path = "../jako-arch-x86_64" }
 jako-abi = { path = "../../crates/jako-abi" }
 jako-core = { path = "../../crates/jako-core" }
 jako-fs = { path = "../../crates/jako-fs" }
+jako-intent-graph = { path = "../../crates/jako-intent-graph" }
+jako-learner = { path = "../../crates/jako-learner" }
+jako-linux = { path = "../../crates/jako-linux" }
 jako-mm = { path = "../../crates/jako-mm" }
+jako-speculation = { path = "../../crates/jako-speculation" }
+jako-theme = { path = "../../crates/jako-theme" }
+jako-disk = { path = "../../crates/jako-disk" }
+jako-ui = { path = "../../crates/jako-ui", optional = true }
+jako-settings = { path = "../../crates/jako-settings", optional = true }
 
 [lints]
 workspace = true

@@ -6,7 +6,7 @@
 //! `panic!`, which ends in the kernel's panic handler.
 
 use crate::gdt::{DOUBLE_FAULT_IST, DescriptorTablePointer, KERNEL_CS};
-use crate::sync::{BootCell, IrqSpinLock};
+use crate::sync::{BootCell, IrqSpinLock, Once};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +25,7 @@ const PAGE_FAULT: u64 = 14;
 const PF_PRESENT: u64 = 1 << 0;
 const PF_WRITE: u64 = 1 << 1;
 const PF_USER: u64 = 1 << 2;
+const PF_FETCH: u64 = 1 << 4;
 const DOUBLE_FAULT: u64 = 8;
 const BREAKPOINT: u64 = 3;
 
@@ -90,8 +91,15 @@ global_asm!(
     .endr
 
     .global jako_trap_common
+    .global jako_trap_common_kernel_gs
     .global jako_trap_return
+    // Entered from user mode (CS RPL 3, at [rsp + 24] above vector, error
+    // code and RIP): switch to the kernel GS base.
     jako_trap_common:
+        test qword ptr [rsp + 24], 3
+        jz jako_trap_common_kernel_gs
+        swapgs
+    jako_trap_common_kernel_gs:
         push r15
         push r14
         push r13
@@ -127,6 +135,11 @@ global_asm!(
         pop r14
         pop r15
         add rsp, 16
+        // Returning to user mode (CS at [rsp + 8]): restore the user GS base.
+        test qword ptr [rsp + 8], 3
+        jz 2f
+        swapgs
+    2:
         iretq
 
     .section .rodata.jako_traps, "a"
@@ -179,7 +192,7 @@ const EMPTY: IdtEntry = IdtEntry {
 
 static IDT: BootCell<[IdtEntry; 256]> = BootCell::new([EMPTY; 256]);
 
-/// Install the IDT. Called once from `boot::init`, after the GDT.
+/// Fill and load the IDT. Called once from `boot::init`, after the GDT.
 pub(crate) fn init() {
     let idt = IDT.as_ptr();
     // SAFETY: `jako_trap_table` is an immutable, fully initialized table
@@ -203,6 +216,12 @@ pub(crate) fn init() {
         // is not loaded yet.
         unsafe { (*idt)[vector] = entry };
     }
+    load_idt();
+}
+
+/// Load the (shared, already filled) IDT on the calling CPU.
+pub(crate) fn load_idt() {
+    let idt = IDT.as_ptr();
     let pointer = DescriptorTablePointer {
         limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
         base: idt as u64,
@@ -254,6 +273,35 @@ impl SyscallFrame<'_> {
     pub fn set_return(&mut self, value: u64) {
         self.frame.rax = value;
     }
+
+    /// The calling thread's user registers as they are at this system
+    /// call: `rip` after the `syscall` instruction, with its FPU/SSE state
+    /// and FS base (the Linux `fork`, M9b).
+    pub fn user_regs(&self) -> crate::task::UserRegs {
+        crate::task::current_user_regs(self.frame)
+    }
+
+    /// Replace the calling thread's user registers (signal delivery and
+    /// `rt_sigreturn`, M9c): the general registers, `rip`, `rsp`, the user
+    /// flags, and the FPU/SSE state, which is loaded at once. The FS base
+    /// is kept.
+    pub fn set_user_regs(&mut self, regs: &crate::task::UserRegs) {
+        crate::task::set_current_user_regs(self.frame, regs);
+    }
+
+    /// Make the system call run again when the thread returns to user
+    /// mode: `rax` gets the call number back and `rip` points at the
+    /// `syscall` instruction (`SA_RESTART`, M9c).
+    pub fn restart(&mut self, number: u64) {
+        self.frame.rax = number;
+        self.frame.rip = self.frame.rip.wrapping_sub(2);
+    }
+
+    /// The system call number this frame entered with, if it is one (the
+    /// kernel restarts calls a signal interrupted, `SA_RESTART`).
+    pub fn is_syscall(&self) -> bool {
+        self.frame.vector == SYSCALL_VECTOR
+    }
 }
 
 /// An exception raised by user-mode code that the frame layer could not resolve.
@@ -276,20 +324,30 @@ pub struct Hooks {
     pub timer_tick: fn(),
     /// For every system call. May switch threads, or exit the current one.
     pub syscall: fn(&mut SyscallFrame<'_>),
+    /// For user page faults on a not-present page, before they count as
+    /// unresolvable: `(address, write, instruction fetch)`. Returns `true`
+    /// if it mapped the page (demand paging), and the access is retried.
+    pub demand_fault: fn(u64, bool, bool) -> bool,
     /// For unresolvable user faults. Must not return to the faulting code.
     pub user_fault: fn(&UserFault) -> !,
+    /// After a reschedule IPI (and its EOI). May switch threads.
+    pub resched: fn(),
+    /// Last thing before any return to user mode (after a system call, an
+    /// interrupt or a resolved fault): the kernel delivers signals here
+    /// (M9c) by rewriting the user registers.
+    pub user_return: fn(&mut SyscallFrame<'_>),
 }
 
-static HOOKS: IrqSpinLock<Option<Hooks>> = IrqSpinLock::new(None);
+static HOOKS: Once<Hooks> = Once::new();
 
-/// Install the kernel's hooks. Call before enabling interrupts or starting
-/// user threads.
+/// Install the kernel's hooks, once. Call before enabling interrupts,
+/// starting user threads or other CPUs. Later calls are ignored.
 pub fn set_hooks(hooks: Hooks) {
-    *HOOKS.lock() = Some(hooks);
+    HOOKS.set(hooks);
 }
 
 fn hooks() -> Option<Hooks> {
-    HOOKS.try_lock_for(1000).and_then(|g| *g)
+    HOOKS.get().copied()
 }
 
 /// Hook called on a double fault instead of panicking (used by boot tests).
@@ -301,10 +359,9 @@ pub fn set_double_fault_hook(hook: fn(&ExceptionInfo) -> !) {
     *DOUBLE_FAULT_HOOK.lock() = Some(hook);
 }
 
-/// Whether `addr` lies inside the double-fault IST stack.
+/// Whether `addr` lies inside the calling CPU's double-fault IST stack.
 pub fn on_double_fault_stack(addr: u64) -> bool {
-    let top = crate::gdt::stack_top(&crate::gdt::DOUBLE_FAULT_STACK);
-    let bottom = crate::gdt::DOUBLE_FAULT_STACK.as_ptr() as u64;
+    let (bottom, top) = crate::percpu::this().df_stack();
     (bottom..top).contains(&addr)
 }
 
@@ -344,6 +401,15 @@ const EXCEPTION_NAMES: [&str; 32] = [
 ];
 
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    trap_dispatch_inner(frame);
+    if frame.cs & 3 == 3
+        && let Some(h) = hooks()
+    {
+        (h.user_return)(&mut SyscallFrame { frame });
+    }
+}
+
+fn trap_dispatch_inner(frame: &mut TrapFrame) {
     if frame.vector == SYSCALL_VECTOR {
         match hooks() {
             Some(h) => (h.syscall)(&mut SyscallFrame { frame }),
@@ -402,6 +468,20 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
                 (h.timer_tick)();
             }
         }
+        v if v == u64::from(crate::smp::XCALL_VECTOR) => {
+            crate::smp::service();
+            crate::apic::end_of_interrupt();
+        }
+        v if v == u64::from(crate::smp::RESCHED_VECTOR) => {
+            crate::apic::end_of_interrupt();
+            if let Some(h) = hooks() {
+                (h.resched)();
+            }
+        }
+        v if crate::irq::is_device(v) => {
+            crate::irq::dispatch(v);
+            crate::apic::end_of_interrupt();
+        }
         v if v == u64::from(SPURIOUS_VECTOR) => {} // no EOI for spurious
         v if v == u64::from(PIC_BASE + 7) || v == u64::from(PIC_BASE + 15) => {} // masked PIC spurious
         _ => {
@@ -419,6 +499,16 @@ fn user_exception(frame: &mut TrapFrame) {
         let cow_candidate =
             frame.error_code & (PF_PRESENT | PF_WRITE | PF_USER) == PF_PRESENT | PF_WRITE | PF_USER;
         if cow_candidate && crate::mm::space::handle_cow_fault(addr) {
+            return;
+        }
+        if frame.error_code & (PF_PRESENT | PF_USER) == PF_USER
+            && let Some(h) = hooks()
+            && (h.demand_fault)(
+                addr,
+                frame.error_code & PF_WRITE != 0,
+                frame.error_code & PF_FETCH != 0,
+            )
+        {
             return;
         }
     }

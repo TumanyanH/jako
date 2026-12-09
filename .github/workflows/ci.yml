@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Hosted CI (ADR-0022): runs the same gate as a local `cargo xtask ci`.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # ADR-0006: Limine 12.x. The release's prebuilt binaries are pinned by hash.
+  LIMINE_VERSION: 12.9.4
+  LIMINE_SHA256: 9880cc04681262214db9b824ed8a5c55296955027d8caa9f55ab52a6dd85d6a0
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf xorriso build-essential
+
+      - name: Limine ${{ env.LIMINE_VERSION }}
+        run: |
+          dir="$RUNNER_TEMP/limine"
+          mkdir -p "$dir"
+          curl -fsSL -o "$RUNNER_TEMP/limine-binary.tar.xz" \
+            "https://github.com/limine-bootloader/limine/releases/download/v${LIMINE_VERSION}/limine-binary.tar.xz"
+          echo "${LIMINE_SHA256}  $RUNNER_TEMP/limine-binary.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/limine-binary.tar.xz" -C "$dir" --strip-components=1
+          make -C "$dir"
+          "$dir/limine" --version
+          echo "JAKO_LIMINE_DIR=$dir" >> "$GITHUB_ENV"
+          echo "JAKO_LIMINE=$dir/limine" >> "$GITHUB_ENV"
+
+      - name: OVMF (Ubuntu file names → the names xtask expects)
+        run: |
+          dir="$RUNNER_TEMP/ovmf"
+          mkdir -p "$dir"
+          ln -s /usr/share/OVMF/OVMF_CODE_4M.fd "$dir/OVMF_CODE.4m.fd"
+          ln -s /usr/share/OVMF/OVMF_VARS_4M.fd "$dir/OVMF_VARS.4m.fd"
+          echo "JAKO_OVMF_DIR=$dir" >> "$GITHUB_ENV"
+
+      # rustup installs the pinned toolchain from rust-toolchain.toml (ADR-0004).
+      - name: Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+
+      - name: cargo xtask ci
+        run: cargo xtask ci

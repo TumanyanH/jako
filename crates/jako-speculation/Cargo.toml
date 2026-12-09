@@ -10,6 +10,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jako-intent-graph = { path = "../jako-intent-graph" }
+jako-mm = { path = "../jako-mm" }
+jako-recovery = { path = "../jako-recovery" }
 
 [lints]
 workspace = true

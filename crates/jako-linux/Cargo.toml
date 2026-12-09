@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-linux"
+description = "The Linux x86_64 personality's portable parts: syscall effect table, errno, initial stack, fd table, paths, memory map."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[dependencies]
+jako-abi = { path = "../jako-abi" }
+jako-intent-graph = { path = "../jako-intent-graph" }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "jako-app-analyze"
+description = "The install-time analyzer as a WASI service: analyzes modules and checks their manifests (OPEN-03)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Links jako-analyzer, so GPL-2.0-only (a system service, unlike the MIT/Apache apps in apps/).
+license = "GPL-2.0-only"
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "analyze"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+jako-analyzer = { path = "../../crates/jako-analyzer" }
+
+[lints]
+workspace = true

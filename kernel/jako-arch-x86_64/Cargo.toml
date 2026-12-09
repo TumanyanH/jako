@@ -13,6 +13,7 @@ publish = false
 # Pinned: 0.6.x requires nightly (ADR-0004 keeps us on stable).
 limine = "=0.5.0"
 jako-mm = { path = "../../crates/jako-mm" }
+jako-acpi = { path = "../../crates/jako-acpi" }
 
 [lints]
 workspace = true
