@@ -96,7 +96,7 @@ pub fn reboot() -> ! {
     // Under QEMU the test harness boots the disk again; elsewhere the
     // debug-exit write is ignored and the machine resets.
     arch::qemu::signal(arch::qemu::ExitCode::Reboot);
-    arch::cpu::reset()
+    arch::power::reboot()
 }
 
 fn read_state() -> Result<Option<State>, String> {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! ACPI tables (U2, M13a): the RSDP, the root table (XSDT or RSDT) and the
-//! MADT (interrupt controllers). Everything here works on byte slices the
+//! ACPI tables (U2, M13a): the RSDP, the root table (XSDT or RSDT), the
+//! MADT (interrupt controllers), the FADT (power-off and reset), the
+//! `\_S5` sleep values from the DSDT's AML, the MCFG (PCIe ECAM) and the
+//! HPET. Everything here works on byte slices the
 //! frame layer copied out of physical memory, so it is portable and
 //! host-tested; every length and checksum is checked before it is used.
 #![no_std]
@@ -227,6 +229,188 @@ impl Madt {
     }
 }
 
+/// A Generic Address Structure: a register in some address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Gas {
+    /// 0 system memory, 1 system I/O, 2 PCI configuration space.
+    pub space: u8,
+    /// Register width in bits.
+    pub bits: u8,
+    /// Its address (for PCI: device << 32 | function << 16 | offset).
+    pub address: u64,
+}
+
+/// Address spaces of a [`Gas`].
+pub mod space {
+    /// Memory-mapped.
+    pub const MEMORY: u8 = 0;
+    /// I/O ports.
+    pub const IO: u8 = 1;
+    /// PCI configuration space of bus 0.
+    pub const PCI: u8 = 2;
+}
+
+fn gas_at(b: &[u8], at: usize) -> Option<Gas> {
+    Some(Gas {
+        space: u8_at(b, at)?,
+        bits: u8_at(b, at + 1)?,
+        address: u64_at(b, at + 4)?,
+    })
+}
+
+/// What the kernel uses of the FADT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Fadt {
+    /// Physical address of the DSDT.
+    pub dsdt: u64,
+    /// The SCI's interrupt.
+    pub sci: u16,
+    /// Port to write `acpi_enable` to, to enter ACPI mode (0: always on).
+    pub smi_cmd: u32,
+    /// The value that enables ACPI mode.
+    pub acpi_enable: u8,
+    /// The PM1a control register (I/O port).
+    pub pm1a_cnt: u32,
+    /// The PM1b control register, or 0.
+    pub pm1b_cnt: u32,
+    /// The reset register, if the platform has one.
+    pub reset: Option<(Gas, u8)>,
+    /// The CMOS index of the RTC's century register, or 0.
+    pub century: u8,
+    /// Whether an 8042 (PS/2 controller) is present
+    /// (`IAPC_BOOT_ARCH`); revision 1 tables don't say, and count as yes.
+    pub i8042: bool,
+}
+
+/// Parse a FADT (`FACP`).
+pub fn fadt(b: &[u8]) -> Option<Fadt> {
+    let t = table(b)?;
+    if t.get(..4)? != b"FACP" {
+        return None;
+    }
+    let revision = u8_at(t, 8)?;
+    let long = t.len() >= 244;
+    let mut dsdt = u64::from(u32_at(t, 40)?);
+    if long && let Some(x) = u64_at(t, 140).filter(|&x| x != 0) {
+        dsdt = x;
+    }
+    let pick = |legacy: usize, x: usize| -> Option<u32> {
+        let l = u32_at(t, legacy)?;
+        if l == 0 && long {
+            let g = gas_at(t, x)?;
+            if g.space == space::IO {
+                return u32::try_from(g.address).ok();
+            }
+        }
+        Some(l)
+    };
+    let flags = u32_at(t, 112).unwrap_or(0);
+    let reset = if t.len() >= 129 && flags & (1 << 10) != 0 {
+        Some((gas_at(t, 116)?, u8_at(t, 128)?))
+    } else {
+        None
+    };
+    let boot_arch = u16_at(t, 109).unwrap_or(0);
+    Some(Fadt {
+        dsdt,
+        sci: u16_at(t, 46)?,
+        smi_cmd: u32_at(t, 48)?,
+        acpi_enable: u8_at(t, 52)?,
+        pm1a_cnt: pick(64, 172)?,
+        pm1b_cnt: pick(68, 184)?,
+        reset,
+        century: u8_at(t, 108).unwrap_or(0),
+        i8042: revision < 2 || boot_arch & 2 != 0,
+    })
+}
+
+/// One AML data object of a package: `ZeroOp`, `OneOp`, `OnesOp`, or a
+/// byte, word or dword constant. Its value and length.
+fn aml_int(b: &[u8]) -> Option<(u64, usize)> {
+    match *b.first()? {
+        0x00 => Some((0, 1)),
+        0x01 => Some((1, 1)),
+        0xFF => Some((u64::MAX, 1)),
+        0x0A => Some((u64::from(u8_at(b, 1)?), 2)),
+        0x0B => Some((u64::from(u16_at(b, 1)?), 3)),
+        0x0C => Some((u64::from(u32_at(b, 1)?), 5)),
+        _ => None,
+    }
+}
+
+/// `SLP_TYPa` and `SLP_TYPb` for S5 (soft off): the first two elements of
+/// `Name (_S5, Package () {...})` in a DSDT or SSDT. Only that one
+/// definition is decoded; the rest of the AML is not interpreted.
+pub fn s5(aml: &[u8]) -> Option<(u8, u8)> {
+    let mut from = 0;
+    while let Some(i) = aml
+        .get(from..)?
+        .windows(4)
+        .position(|w| w == b"_S5_")
+        .map(|i| i + from)
+    {
+        from = i + 4;
+        // NameOp, optionally with a root prefix, right before the name.
+        let named =
+            (i >= 1 && aml[i - 1] == 0x08) || (i >= 2 && aml[i - 1] == b'\\' && aml[i - 2] == 0x08);
+        if !named || u8_at(aml, i + 4)? != 0x12 {
+            continue;
+        }
+        // PkgLength: bits 6-7 of the lead byte say how many bytes follow.
+        let lead = u8_at(aml, i + 5)?;
+        let mut at = i + 6 + usize::from(lead >> 6);
+        let _count = u8_at(aml, at)?;
+        at += 1;
+        let (a, n) = aml_int(aml.get(at..)?)?;
+        let (b, _) = aml_int(aml.get(at + n..)?)?;
+        return Some((a as u8, b as u8));
+    }
+    None
+}
+
+/// One PCIe configuration space window (MCFG).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ecam {
+    /// Physical base address (of bus 0, even if `start_bus` is higher).
+    pub base: u64,
+    /// PCI segment group.
+    pub segment: u16,
+    /// First bus decoded.
+    pub start_bus: u8,
+    /// Last bus decoded.
+    pub end_bus: u8,
+}
+
+/// The windows an MCFG lists.
+pub fn mcfg(b: &[u8]) -> Option<Vec<Ecam>> {
+    let t = table(b)?;
+    if t.get(..4)? != b"MCFG" {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = HEADER + 8;
+    while at + 16 <= t.len() {
+        out.push(Ecam {
+            base: u64_at(t, at)?,
+            segment: u16_at(t, at + 8)?,
+            start_bus: u8_at(t, at + 10)?,
+            end_bus: u8_at(t, at + 11)?,
+        });
+        at += 16;
+    }
+    Some(out)
+}
+
+/// The HPET's register block (physical, memory space), from its table.
+pub fn hpet(b: &[u8]) -> Option<u64> {
+    let t = table(b)?;
+    if t.get(..4)? != b"HPET" {
+        return None;
+    }
+    let g = gas_at(t, 40)?;
+    (g.space == space::MEMORY && g.address != 0).then_some(g.address)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -281,6 +465,76 @@ mod tests {
         let mut bad = x.clone();
         bad[40] ^= 1;
         assert_eq!(table(&bad), None);
+    }
+
+    #[test]
+    fn a_fadt_with_reset_and_x_fields() {
+        let mut body = vec![0u8; 276 - HEADER];
+        let at = |o: usize| o - HEADER;
+        body[at(40)..at(44)].copy_from_slice(&0x1000u32.to_le_bytes());
+        body[at(46)..at(48)].copy_from_slice(&9u16.to_le_bytes());
+        body[at(48)..at(52)].copy_from_slice(&0xB2u32.to_le_bytes());
+        body[at(52)] = 0xF1;
+        body[at(64)..at(68)].copy_from_slice(&0x604u32.to_le_bytes());
+        body[at(109)..at(111)].copy_from_slice(&0u16.to_le_bytes()); // no 8042
+        body[at(112)..at(116)].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        body[at(116)] = space::IO;
+        body[at(117)] = 8;
+        body[at(120)..at(128)].copy_from_slice(&0xCF9u64.to_le_bytes());
+        body[at(128)] = 6;
+        body[at(140)..at(148)].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut t = sdt(b"FACP", &body);
+        t[8] = 5;
+        fix_checksum(&mut t, 9);
+        let f = fadt(&t).unwrap();
+        assert_eq!(f.dsdt, 0x2000, "X_DSDT wins");
+        assert_eq!((f.sci, f.smi_cmd, f.acpi_enable), (9, 0xB2, 0xF1));
+        assert_eq!((f.pm1a_cnt, f.pm1b_cnt), (0x604, 0));
+        let (g, v) = f.reset.unwrap();
+        assert_eq!((g.space, g.address, v), (space::IO, 0xCF9, 6));
+        assert!(!f.i8042);
+    }
+
+    #[test]
+    fn s5_from_aml() {
+        // Name (_S5, Package (0x04) { 0x05, Zero, Zero, Zero })
+        let aml = [
+            0x10, 0x20, b'_', b'S', b'4', b'_', // noise: another name
+            0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0A, 0x05, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(s5(&aml), Some((5, 0)));
+        // A root-prefixed name, one-byte constants.
+        let aml = [
+            0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0A, 0x07, 0x01,
+        ];
+        assert_eq!(s5(&aml), Some((7, 1)));
+        // A reference (no NameOp) is skipped.
+        assert_eq!(
+            s5(&[0x70, b'_', b'S', b'5', b'_', 0x12, 0x04, 0x02, 0, 0]),
+            None
+        );
+        assert_eq!(s5(&[]), None);
+    }
+
+    #[test]
+    fn mcfg_and_hpet() {
+        let mut body = vec![0u8; 8];
+        body.extend_from_slice(&0xB000_0000u64.to_le_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0xFF, 0, 0, 0, 0]);
+        let m = mcfg(&sdt(b"MCFG", &body)).unwrap();
+        assert_eq!(
+            m,
+            [Ecam {
+                base: 0xB000_0000,
+                segment: 0,
+                start_bus: 0,
+                end_bus: 255
+            }]
+        );
+        let mut body = vec![0u8; 20];
+        body[4] = space::MEMORY;
+        body[8..16].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        assert_eq!(hpet(&sdt(b"HPET", &body)), Some(0xFED0_0000));
     }
 
     #[test]

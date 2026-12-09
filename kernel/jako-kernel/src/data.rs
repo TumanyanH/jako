@@ -124,6 +124,13 @@ impl Device for Disk {
 static FS: IrqSpinLock<Option<JakoFs<Disk>>> = IrqSpinLock::new(None);
 /// A data disk is attached.
 static ATTACHED: AtomicBool = AtomicBool::new(false);
+/// The disk it is on, plus one (0: none).
+static DISK: AtomicU64 = AtomicU64::new(0);
+
+/// The disk the data file system is on.
+pub fn disk() -> Option<usize> {
+    (DISK.load(Ordering::Relaxed) as usize).checked_sub(1)
+}
 /// The tmpfs clock at the last commit.
 static COMMITTED_CLOCK: AtomicU64 = AtomicU64::new(0);
 /// Commits so far.
@@ -149,6 +156,10 @@ pub fn is_blank(region: Region) -> bool {
 /// `data_disk=format` is on the command line (the test kernel always
 /// formats a blank disk: xtask gives it a fresh one).
 pub fn format_requested() -> bool {
+    // The live installer leaves blank disks alone: they are its targets.
+    if crate::install::live() {
+        return false;
+    }
     cfg!(feature = "test-boot")
         || arch::boot::cmdline()
             .split_whitespace()
@@ -175,6 +186,7 @@ pub fn attach(region: Region) -> Result<String, FsErr> {
     );
     let used = fs.used_blocks();
     *FS.lock() = Some(fs);
+    DISK.store(region.disk as u64 + 1, Ordering::Relaxed);
     ATTACHED.store(true, Ordering::Relaxed);
     Ok(format!(
         "{}generation {generation}, {used} blocks in use",

@@ -176,7 +176,10 @@ pub fn host_programs() -> Result<BTreeMap<String, PathBuf>> {
         }
     }
     for prog in OPTIONAL_PROGRAMS {
-        let Some(path) = which(prog) else {
+        // A program unpacked from a distribution package into
+        // `build/host-extra/root` (not installed system-wide) counts too.
+        let extra = root().join("build/host-extra/root/usr/bin").join(prog);
+        let Some(path) = which(prog).or_else(|| extra.is_file().then_some(extra)) else {
             println!(
                 "xtask: no `{prog}` on the host: the image goes without it (its test is skipped)"
             );

@@ -83,6 +83,30 @@ pub mod sys {
     /// new window; returns the window number (U4). Only the compositor can:
     /// it needs the display handle with `WRITE`.
     pub const LAUNCH: u64 = 24;
+    /// `pty_spawn(cmd_ptr, cmd_len, size, notify) -> master`: start the
+    /// program `cmd` names (`path args...`) in the caller's session on a
+    /// new pseudo-terminal of `size & 0xFFFF` columns and `size >> 16`
+    /// rows, and return a handle to the pty's master end, `READ | WRITE`
+    /// (U5). A native program gets the slave end as its console handle; a
+    /// Linux program gets it as descriptors 0, 1, 2 and controlling
+    /// terminal, with `TERM=xterm-256color`. Reading the master never
+    /// blocks: `Again` when nothing is waiting, 0 once the program's side
+    /// is closed. Pipe `notify` gets [`super::keys::PTY_READY`] whenever
+    /// output arrives for an empty master and when the program's side
+    /// closes, so the app can block on that pipe.
+    pub const PTY_SPAWN: u64 = 25;
+    /// `pty_size(master, size)`: the pty's window size changed (`size` as
+    /// for [`PTY_SPAWN`]); its foreground process group gets `SIGWINCH`.
+    pub const PTY_SIZE: u64 = 26;
+    /// `hw_report(out_ptr, out_len) -> len` (M13a): the hardware report,
+    /// UTF-8, one `key: value` per line (CPU, memory, firmware, ACPI,
+    /// disks, USB devices); the full length is returned.
+    pub const HW_REPORT: u64 = 27;
+    /// `install(op, disk, out_ptr, out_len) -> len` (M13b): op 0 lists the
+    /// disks, one line each; op 1 installs Jako on all of disk `disk`
+    /// (erasing it) and gives the steps, the last line `done: ...` or
+    /// `error: ...`. The full length of the text is returned.
+    pub const INSTALL: u64 = 28;
 }
 
 /// Handles every new process starts with.
@@ -165,10 +189,59 @@ pub mod keys {
     pub const CLOSE: u16 = 0xF00D;
     /// Switch to workspace 1..=4 (F1..F4, U3): `WORKSPACE + n - 1`.
     pub const WORKSPACE: u16 = 0xF010;
-    /// Start app `n` of [`APPS`] (F5, F6, ..., U4): `LAUNCH + n`.
+    /// Start app `n` of [`APPS`] (F5, F6, F7, U4, U5): `LAUNCH + n`.
     pub const LAUNCH: u16 = 0xF020;
     /// The apps the compositor can start: `(name, image)`.
-    pub const APPS: &[(&str, &str)] = &[("files", "/bin/jfiles"), ("settings", "/bin/jsettings")];
+    pub const APPS: &[(&str, &str)] = &[
+        ("files", "/bin/jfiles"),
+        ("settings", "/bin/jsettings"),
+        ("terminal", "/bin/jterm"),
+    ];
+    /// Cursor up (U5).
+    pub const UP: u16 = 0xF030;
+    /// Cursor down.
+    pub const DOWN: u16 = 0xF031;
+    /// Cursor left.
+    pub const LEFT: u16 = 0xF032;
+    /// Cursor right.
+    pub const RIGHT: u16 = 0xF033;
+    /// Home.
+    pub const HOME: u16 = 0xF034;
+    /// End.
+    pub const END: u16 = 0xF035;
+    /// Page up.
+    pub const PAGE_UP: u16 = 0xF036;
+    /// Page down.
+    pub const PAGE_DOWN: u16 = 0xF037;
+    /// Insert.
+    pub const INSERT: u16 = 0xF038;
+    /// Delete.
+    pub const DELETE: u16 = 0xF039;
+    /// F8 to F11 (U5): `F8 + n`. F1 to F7 and F12 belong to the desktop.
+    pub const F8: u16 = 0xF040;
+    /// Not a key: the window's content area is now `cols` × `rows`
+    /// character cells (U5). Sent only to a window showing a cell grid,
+    /// followed by two more codes: `cols`, then `rows`.
+    pub const RESIZE: u16 = 0xF00E;
+    /// Not a key: the kernel tells a terminal app that its pty has output
+    /// waiting, or that the program's side closed (U5, `sys::PTY_SPAWN`).
+    pub const PTY_READY: u16 = 0xF00F;
+    /// Modifier bits a key code carries (U5): a code is a base key (a
+    /// character below 0x80, or one of the codes above) or'ed with these.
+    /// Shift is only added to keys it doesn't already change (Tab, Enter,
+    /// the cursor and editing keys).
+    pub const SHIFT: u16 = 0x0100;
+    /// Control held.
+    pub const CTRL: u16 = 0x0200;
+    /// Alt held.
+    pub const ALT: u16 = 0x0400;
+    /// All modifier bits.
+    pub const MODS: u16 = SHIFT | CTRL | ALT;
+
+    /// `code` without its modifier bits, and the bits.
+    pub const fn split(code: u16) -> (u16, u16) {
+        (code & !MODS, code & MODS)
+    }
 }
 
 /// Process exit codes with a fixed meaning.

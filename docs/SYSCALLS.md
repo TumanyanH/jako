@@ -54,7 +54,7 @@ A directory handle grants **only its subtree**. A leading `/` in a path means th
 | 7 | `STAT` | dir, path_ptr, path_len, out_ptr | 0 | Writes a `Stat` (32 bytes). May be served from a committed speculative branch (level B, ADR-0030). The result is byte-identical either way. |
 | 8 | `FSTAT` | handle, out_ptr | 0 | Writes a `Stat`. Any right on the handle is enough. |
 | 9 | `READDIR` | dir, index, out_ptr, out_len | bytes written, 0 past the end | Writes a `DirEntryHeader` (16 bytes) followed by the name. A buffer that is too small gives `Range`. |
-| 10 | `CLOCK` | clock id | nanoseconds | 0 is monotonic and 1 is realtime. **Realtime currently equals monotonic** (time since boot), because Jako doesn't read the RTC yet. |
+| 10 | `CLOCK` | clock id | nanoseconds | 0 is monotonic and 1 is realtime: Unix time from the CMOS RTC read at boot (taken as UTC) plus the monotonic clock (M13a). |
 | 11 | `RANDOM` | ptr, len (at most 4096) | 0 | **Not cryptographically secure** (splitmix64 over the TSC, re-seeded from `rdrand` where the CPU has it). Jako has no vetted entropy pool yet. Re-seeded after every undo restore (M8), so restored processes never see numbers handed out after their step. |
 | 12 | `MAP_ANON` | len | address | Maps zeroed read/write pages. Successive calls return adjacent ranges. Limit: 256 MiB per process, beyond that `NoMem`. |
 | 13 | `SEEK` | handle, offset (i64), whence | new offset | `whence`: 0 = set, 1 = current, 2 = end. Files only. |
@@ -68,6 +68,11 @@ A directory handle grants **only its subtree**. A leading `/` in a path means th
 | 21 | `DISPLAY` | handle, op, a, b, c | value | Needs a display handle with `WRITE`. `op` 0 `INFO`: `width << 32 \| height`. `op` 1 `PRESENT` (ptr, stride, rect): copy pixels (`0x00RRGGBB`) from the caller's memory to the screen rectangle `rect` (`x \| y << 16 \| w << 32 \| h << 48`, clipped to the screen); `ptr` is the rectangle's top-left pixel, rows are `stride` pixels apart, and stride 0 repeats one row. `op` 2 `VOLATILE` (rect): screen comparisons skip that rectangle (a clock). |
 | 22 | `UNDO_STATUS` | handle, out_ptr, out_len | full length | Needs the display handle. One UTF-8 line: how many steps undo can go back, and what the last restore could not undo (M8). |
 | 23 | `CFG_DIFF` | root, out_ptr, out_len | full length | Needs a namespace root handle with `READ` (`Perm` for any other directory). What the configuration layer changes in `/etc` (M10), one line per path: `A` added, `M` modified or `D` removed, a space, and the path relative to `/etc`. |
+| 24 | `LAUNCH` | see `jako_abi::sys::LAUNCH` | | The compositor starts an app (U3). |
+| 25 | `PTY_SPAWN` | cmd_ptr, cmd_len, size, notify | master handle | U5, ADR-0050. `size` is `cols \| rows << 16`. `notify` must be a pipe handle with `WRITE`: the kernel writes the 2-byte key code `PTY_READY` into it when the master has output after being empty, and once when the program's side hangs up. The command is a path and arguments; a Linux program gets the pty as its controlling terminal and `TERM=xterm-256color`, a native one as its console. `READ` on the master gives `Again` when there is nothing to read and 0 after the hang-up. |
+| 26 | `PTY_SIZE` | master, size | 0 | Sets the pty's size (`cols \| rows << 16`); the foreground job gets `SIGWINCH`. |
+| 27 | `HW_REPORT` | out_ptr, out_len | full length | M13a. The hardware report, UTF-8, one `key: value` per line: CPU, CPUs and APIC mode, memory, firmware, TSC source, ACPI (S5, reset), PS/2, each disk (bus, size), each USB HID device. "This computer" in Settings shows it. |
+| 28 | `INSTALL` | op, disk, out_ptr, out_len | full length | M13b. Op 0: the disks, one line each (`disk N: BUS SIZE MiB, HOLDS`, with `(in use)` for the boot and data disks). Op 1: erase all of disk `disk` and install Jako on it (GPT, BIOS boot, ESP, JakoFS); the text is the steps, ending in `done: ...` or `error: ...`. Disks in use are refused. `install` in `jsh`. |
 
 ## Wire structures (little-endian)
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! virtio-blk driver (legacy PCI interface), with an optional slow-media
-//! model.
+//! The block layer: virtio-blk (legacy PCI interface), with an optional
+//! slow-media model, and the AHCI and NVMe disks of [`crate::storage`]
+//! numbered after the virtio ones (M13a).
 //!
 //! # Devices
 //! Every QEMU `virtio-blk-pci` with `disable-modern=on` (vendor 0x1AF4,
@@ -164,6 +165,8 @@ static BLK: IrqSpinLock<Vec<Blk>> = IrqSpinLock::new(Vec::new());
 /// Information about the attached device.
 #[derive(Debug, Clone, Copy)]
 pub struct Info {
+    /// `"virtio"`, `"ahci"` or `"nvme"`.
+    pub kind: &'static str,
     /// Capacity in bytes.
     pub bytes: u64,
     /// The slow-media model, if any.
@@ -172,22 +175,37 @@ pub struct Info {
 
 /// Find and set up every device. Call once, on CPU 0 (MSI-X targets it).
 /// Returns them in disk order.
+///
+/// Virtio disks come first, then AHCI and NVMe disks ([`crate::storage`],
+/// M13a), which the slow-media model does not apply to.
 pub fn init(model: Option<Model>) -> Result<Vec<Info>, BlkError> {
     let devs: Vec<_> = pci::scan()
         .into_iter()
         .filter(|d| d.vendor == VENDOR && d.device == DEVICE_LEGACY_BLK)
         .take(MAX_DISKS)
         .collect();
-    if devs.is_empty() {
-        return Err(BlkError::NoDevice);
-    }
     let mut infos = Vec::new();
     for dev in devs {
         let (blk, info) = setup(&dev, model)?;
         BLK.lock().push(blk);
         infos.push(info);
     }
+    for (kind, bytes) in crate::storage::init() {
+        infos.push(Info {
+            kind,
+            bytes,
+            model: None,
+        });
+    }
+    if infos.is_empty() {
+        return Err(BlkError::NoDevice);
+    }
     Ok(infos)
+}
+
+/// Disk `disk` as an index among the AHCI/NVMe disks, if it is one.
+fn native(disk: usize) -> Option<usize> {
+    disk.checked_sub(BLK.lock().len())
 }
 
 fn setup(dev: &pci::Device, model: Option<Model>) -> Result<(Blk, Info), BlkError> {
@@ -245,6 +263,7 @@ fn setup(dev: &pci::Device, model: Option<Model>) -> Result<(Blk, Info), BlkErro
     Ok((
         blk,
         Info {
+            kind: "virtio",
             bytes: capacity * SECTOR,
             model,
         },
@@ -253,7 +272,7 @@ fn setup(dev: &pci::Device, model: Option<Model>) -> Result<(Blk, Info), BlkErro
 
 /// Whether disk `disk` is attached and set up.
 pub fn present(disk: usize) -> bool {
-    BLK.lock().len() > disk
+    native(disk).is_none_or(|i| i < crate::storage::count())
 }
 
 /// Counters of all disks together.
@@ -269,7 +288,25 @@ pub fn stats() -> BlkStats {
 
 /// Capacity of disk `disk` in bytes.
 pub fn capacity(disk: usize) -> Option<u64> {
-    BLK.lock().get(disk).map(|b| b.capacity)
+    match native(disk) {
+        Some(i) => crate::storage::bytes(i),
+        None => BLK.lock().get(disk).map(|b| b.capacity),
+    }
+}
+
+/// An AHCI/NVMe request, done synchronously.
+fn native_request(
+    i: usize,
+    req: Req,
+    off: u64,
+    pages: &[&DmaBuf],
+    limit: u64,
+) -> Result<(), BlkError> {
+    match req {
+        Req::Flush => crate::storage::flush(i),
+        Req::In => crate::storage::transfer(i, false, off, pages, limit),
+        Req::Out => crate::storage::transfer(i, true, off, pages, limit),
+    }
 }
 
 impl Blk {
@@ -520,6 +557,9 @@ fn request_limited(
     pages: &[&DmaBuf],
     limit: u64,
 ) -> Result<(), BlkError> {
+    if let Some(i) = native(disk) {
+        return native_request(i, req, off, pages, limit);
+    }
     let me = arch::task::current();
     let slot = loop {
         let r = arch::cpu::without_interrupts(|| {
@@ -559,6 +599,9 @@ fn request_polled_limited(
     pages: &[&DmaBuf],
     limit: u64,
 ) -> Result<(), BlkError> {
+    if let Some(i) = native(disk) {
+        return native_request(i, req, off, pages, limit);
+    }
     let slot = arch::cpu::without_interrupts(|| {
         let mut g = BLK.lock();
         let b = g.get_mut(disk).ok_or(BlkError::NoDevice)?;

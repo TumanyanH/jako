@@ -398,7 +398,7 @@ Prior art: EROS (Shapiro et al., SOSP'99) and Aurora (Tsalapatis et al., SOSP'21
     - ✅ Host: `jako_linux::signal` (frame layout, `rt_sigreturn` restore, masks, bad frames).
     - All earlier tests still pass, including undo with the new shared group state.
   - **Not yet:** stop/continue and job control (M9d), `timer_create`, `signalfd`, queued real-time signals.
-- **M9d: terminals.** ✅ (2026-12-05; htop pending the host having it)
+- **M9d: terminals.** ✅ (2026-12-05; htop 2026-12-09)
   - Work: ttys, ptys, job control, `ioctl`, `poll`/`epoll`.
   - Done when: nvim and htop are usable interactively.
   - **How it is tested (ADR-0046):** a host-built driver, `ptyrun`, runs a program on a pty and types scripted keys at it; the result (exit status and the file it leaves) must equal the same run on Linux. A real person's terminal is U5.
@@ -406,9 +406,9 @@ Prior art: EROS (Shapiro et al., SOSP'99) and Aurora (Tsalapatis et al., SOSP'21
     - ✅ `m9d_terminals_behave_like_linux` (31 lines identical to Linux): canonical lines with echo, raw mode, erase/kill editing, `^D` end of file, `TIOCSWINSZ` → `SIGWINCH`, `^C` kills the foreground job; a shell-like session leader's job stops on `^Z`, continues on `SIGCONT`, stops on `SIGSTOP` and is reported by `wait4`; `poll`, `select`, `ppoll`, `epoll` and `eventfd`, including a pipe's `POLLHUP`.
     - ✅ `m9d_nvim_edits_a_file_on_a_pty`: nvim 0.12 inserts text, opens a line with a tab, deletes a line, writes and quits; the file is identical to Linux's.
     - ✅ `m9d_less_pages_a_file_on_a_pty`: less goes to the end, the start, searches, and quits.
-    - ⏸ `m9d_htop_runs_on_a_pty`: htop isn't installed on the build host, so the image goes without it and the test says it is skipped. Installing htop on the host enables it.
+    - ✅ `m9d_htop_runs_on_a_pty` (2026-12-09, with U5's `/proc`, `capget` and `prctl`): htop starts, draws, quits on `q`, and exits like it does on Linux.
     - ✅ Host: `jako_linux::tty` (13 tests).
-  - **Not yet:** background-group `SIGTTIN`/`SIGTTOU`, `SIGHUP` on hang-up, undo of terminal state, `/proc` (htop will need it).
+  - **Not yet:** background-group `SIGTTIN`/`SIGTTOU`, `SIGHUP` on hang-up, undo of terminal state. (`/proc` came with U5.)
 - **M9e: networking.**
   - Work: sockets, a TCP/IP stack, virtio-net.
   - Done when: curl fetches over HTTPS and a simple server accepts connections.
@@ -647,7 +647,7 @@ Inode version counters stay the same numbers that speculation validates and undo
   - ✅ `test-boot` unchanged (all four configurations and both persistence boots); `jako-disk` 12 host tests, including the bundle format (GNU tar lists and extracts bundles).
 - **Not done yet:** UEFI `BootNext` (so under OVMF a generation that panics before its first write is still booted again: the "first instruction" criterion is open); `/data/system` beyond `/cfg`; migrations; a signed root for `/os`.
 
-## M13a — Hardware baseline: 2011–2026 PCs (ADR-0038)
+## M13a — Hardware baseline: 2011–2026 PCs (ADR-0038) ✅ in QEMU (2026-12-09); real machines pending
 **Goal:** Jako boots and is usable on real machines in the target range, not only in QEMU.
 - **ACPI tables:**
   - the MADT (LAPIC, x2APIC, IOAPIC, interrupt overrides);
@@ -668,8 +668,16 @@ Inode version counters stay the same numbers that speculation validates and undo
     - `-smp 1` and `-smp 8` with x2APIC;
   - power-off and reboot work through ACPI in every configuration;
   - `docs/results/HARDWARE.md` records real machines, at least one BIOS-era and one UEFI-only, with what works and what doesn't.
+- **Built (ADR-0051):** `jako-acpi` FADT, `\_S5`, MCFG and HPET; ACPI power-off and reset; x2APIC; all-bus PCI scan and memory BARs; AHCI and NVMe (`kernel/.../storage/`); xHCI with HID boot keyboards and mice (`usb.rs`); the CMOS RTC; TSC from CPUID 0x15, the PIT or the HPET; the hardware report (`HW_REPORT`, "This computer" in Settings); `cargo xtask test-hw`; `JAKO_MACHINE` and `JAKO_USB` for `run` and `screenshot`.
+- **Result** (2026-12-09):
+  - ✅ `cargo xtask test-hw`, six machines, each running the M11 data-disk tests on its disk and `m13a_hardware_matches_the_machine`, and each ending through ACPI with no debug-exit device: `pc` + SeaBIOS + virtio + PS/2 (S5); `q35,i8042=off` + OVMF + AHCI + USB keyboard and mouse, 8 CPUs (reset register); `q35` + OVMF + NVMe, 4 CPUs, TSC from the HPET (S5); `q35,i8042=off` + SeaBIOS + NVMe + USB, 8 CPUs (reset); `pc` + OVMF + AHCI + USB (S5); `q35` + SeaBIOS + AHCI under TCG, 2 CPUs, xAPIC (S5).
+  - ✅ The desktop on `q35,i8042=off` with only USB input: F7 opens a terminal and typed commands run (`JAKO_MACHINE=q35,i8042=off JAKO_USB=1 cargo xtask screenshot --keys=...`).
+  - ✅ 8 CPUs in x2APIC mode: the M2, M5b, M9c and U5 tests pass.
+  - ✅ Host: `jako-acpi` 6 tests, `jako_core::time` 2 tests.
+  - ⏸ Real machines: none recorded yet (`docs/results/HARDWARE.md` says how). The EliteBook 645 G10 is the UEFI-only one; there is still no BIOS-era machine (ADR-0049).
+- **Not yet:** MSI/MSI-X completion for AHCI/NVMe/xHCI (all polled), USB hubs and hot-plug, 32-bit UEFI (untested: no IA32 OVMF on the host), ECAM (the MCFG is parsed, not used).
 
-## M13b — Bootable installer (ADR-0038)
+## M13b — Bootable installer (ADR-0038) ✅ in QEMU (2026-12-10); real machines pending
 **Goal:** one image, written to a USB stick or a DVD, boots on BIOS and UEFI machines in the target range. It partitions a disk, installs Jako, and the installed disk boots on its own.
 - **The installer image:**
   - a hybrid ISO, bootable as a USB stick and as a DVD;
@@ -693,6 +701,14 @@ Inode version counters stay the same numbers that speculation validates and undo
   - a file written in `/data` survives a second reboot, and `fsck` is clean;
   - a disk installed under BIOS also boots under OVMF, and the reverse;
   - one real BIOS machine and one real UEFI-only machine are recorded in `docs/results/HARDWARE.md`.
+- **Built (ADR-0052):** `jako_disk::install` (the layout and the whole-disk writer, also used by `cargo xtask disk`); the kernel installer (`install.rs`), which takes the kernel file and the initramfs already in memory and the boot loader files under `/install`; the `INSTALL` system call; `install` in `jsh`; `cargo xtask test-install`.
+- **Changed:** `limine bios-install` is not ported. Its output for the fixed layout (boot code and stage 2) is made at build time and copied. No UEFI boot entry is written; the fallback path boots the disk. Whole disks only.
+- **Result** (2026-12-10, KVM, 2 CPUs, 2 GiB):
+  - ✅ `cargo xtask test-install`: for SeaBIOS and OVMF × virtio-blk, AHCI and NVMe, the ISO installs on an empty 8 GiB disk (`m13b_install_writes_a_disk_that_boots`). The disk alone then boots as generation 1 with `/data` on its own partition and writes `/data` (`m11_data_survives_a_reboot`). It boots again under **the other firmware** and the files are there. 6 cases, 18 boots, 15–45 s a case.
+  - ✅ Host: `jako-disk` `install_writes_a_bootable_layout`.
+  - ✅ `install` in `jsh` lists the disks on the desktop.
+  - ⏸ Real machines (as M13a).
+- **Not yet:** installing into an existing empty partition; 4K-sector disks; >2 TiB disks are untested; `fsck` is the mount check only; the UEFI boot entry (with M12's `BootNext`).
 
 ## UI track
 Each step builds on the M8c desktop (`jwm`, `jsh`, `jnote`) and keeps the M8 undo and pixel tests passing. The open decisions are OPEN-20 (the rendering stack) and OPEN-21 (the token schema).
@@ -783,11 +799,17 @@ Each step builds on the M8c desktop (`jwm`, `jsh`, `jnote`) and keeps the M8 und
   - ✅ Host: `jako-settings` (6 tests).
   - The steps are checked by state and pixels, not stored screen images, so a theme's assets can change without new references.
 
-### U5 — Terminal (needs M9d)
+### U5 — Terminal (needs M9d) ✅ (2026-12-09)
 - A terminal emulator over ptys, which runs Linux programs in the Linux view and native ones in the native view.
 - **Done when:** a scripted session edits a file in nvim, builds it with make, and runs htop, inside the terminal.
 - **Also in U5 (ADR-0049):** the minimal synthetic `/proc` htop needs, and htop on the build host, which also enables M9d's skipped htop test.
-- **Next:** U5 was chosen on 2026-12-09 to come before M13a (ADR-0049).
+- **Built (ADR-0050):** `crates/jako-vt` (the emulator and the row-update wire format); `jterm` (F7); `jwm` draws terminal grids; `PTY_SPAWN`/`PTY_SIZE`; extended keys and modifiers; `PTY_READY` events; the synthetic `/proc`.
+- **Result** (KVM, 4 CPUs):
+  - ✅ `u5_terminal_edits_builds_and_runs_htop`: F7 opens a terminal running bash; nvim writes `hello.txt`; `make` builds `shout.txt` from it with `tr` (gcc is only in the `m9b-gcc` image); htop starts and quits with status 0; the screen equals a full redraw.
+  - ✅ `u5_proc_shows_processes_cpu_and_memory`: `ps` and `top -b -n 1` (busybox) list a sleeping process with its command line; `/proc/self/stat` has 52 fields; `meminfo`, `uptime` and `loadavg` parse.
+  - ✅ Host: `jako-vt` 21 tests.
+  - ✅ `m9d_htop_runs_on_a_pty` now runs too (it was skipped): htop's exit status equals Linux's.
+- **Not yet:** scrollback, undo of terminal state, copy and paste.
 
 ### U6 — System apps (needs M12 and M13b)
 - An update center (stage, trial, roll back).

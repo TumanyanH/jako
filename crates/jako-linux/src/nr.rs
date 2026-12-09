@@ -140,6 +140,8 @@ syscalls! {
     setfsuid = 122, EffectfulSkip;
     setfsgid = 123, EffectfulSkip;
     getsid = 124, Pure;
+    capget = 125, Pure;
+    capset = 126, EffectfulSkip;
     rt_sigpending = 127, ReadOnly;
     rt_sigsuspend = 130, EffectfulSkip;
     sigaltstack = 131, EffectfulBuffer;

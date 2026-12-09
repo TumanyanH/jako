@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 [package]
 name = "jako-desk"
-description = "The M8c desktop: the jwm compositor and its clients (jsh, jnote), native ring-3 programs."
+description = "The desktop: the jwm compositor and its clients (jsh, jnote, jfiles, jsettings, jterm), native ring-3 programs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -38,6 +38,7 @@ jako-rt = { path = "../jako-rt" }
 jako-settings = { path = "../../crates/jako-settings" }
 jako-theme = { path = "../../crates/jako-theme" }
 jako-ui = { path = "../../crates/jako-ui" }
+jako-vt = { path = "../../crates/jako-vt" }
 
 [lints]
 workspace = true

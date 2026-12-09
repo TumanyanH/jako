@@ -18,3 +18,4 @@ pub mod cap;
 pub mod elf;
 pub mod sched;
 pub mod smp;
+pub mod time;

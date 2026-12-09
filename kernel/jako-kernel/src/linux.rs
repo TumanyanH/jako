@@ -96,6 +96,8 @@ const UTSNAME: [&str; 6] = [
 ];
 /// The environment a program started by the kernel gets.
 const ENV: [&str; 3] = ["PATH=/bin:/sbin", "HOME=/", "LC_ALL=C"];
+/// What a program started on a terminal app's pty gets as well (U5).
+const TERM_ENV: [&str; 1] = ["TERM=xterm-256color"];
 /// Device numbers in `st_dev`.
 const DEV_INITRAMFS: u64 = 1;
 const DEV_TMPFS: u64 = 2;
@@ -144,6 +146,34 @@ pub struct Linux {
     stopped: Option<u32>,
     /// A stop or continue the parent's `wait4` has not seen yet.
     report: Option<Report>,
+}
+
+/// What `/proc/<pid>` shows of a Linux process (U5).
+#[derive(Debug, Clone, Copy)]
+pub struct ProcView {
+    /// Process group (0: the process's own id).
+    pub pgid: u64,
+    /// Session (0: the process's own id).
+    pub sid: u64,
+    /// The controlling pty.
+    pub tty: Option<u32>,
+    /// Stopped by job control.
+    pub stopped: bool,
+    /// Bytes mapped.
+    pub vsize: u64,
+}
+
+impl Linux {
+    /// Its `/proc` view.
+    pub fn proc_view(&self) -> ProcView {
+        ProcView {
+            pgid: self.pgid,
+            sid: self.sid,
+            tty: self.ctty,
+            stopped: self.stopped.is_some(),
+            vsize: self.vm.regions().map(|r| r.end - r.start).sum(),
+        }
+    }
 }
 
 /// A job-control change for the parent to `wait4` for (M9d).
@@ -404,6 +434,73 @@ pub fn spawn(
     exec::spawn_path(path, args, class)
 }
 
+/// Start `path` with `args` on pty `id` (from [`pty_create`]) for a
+/// terminal app (U5). A native Jako program runs in the native view with
+/// the slave as its console handle; anything else is a Linux program in
+/// the Linux view, on the slave as its controlling terminal. Returns the
+/// pty's number; the caller holds its master.
+pub fn spawn_on_pty(
+    id: u32,
+    path: &str,
+    args: &str,
+    class: jako_core::sched::Class,
+) -> Result<(), SpawnError> {
+    let native = crate::vfs::read_file(path).filter(|image| {
+        jako_core::elf::parse(image, USER_END).is_ok_and(|e| e.brand == jako_core::elf::Brand::Jako)
+    });
+    match native {
+        Some(image) => proc::spawn_elf_on(image, args, class, id)?,
+        None => exec::spawn_path_on(path, args, class, Some(id))?,
+    };
+    Ok(())
+}
+
+/// A new pty of `cols` x `rows` for a terminal app (U5); returns its
+/// number. The app takes its master before a program starts on it, so the
+/// program never finds the master gone.
+pub fn pty_create(cols: u16, rows: u16, notify: crate::pipe::PipeId) -> u32 {
+    term::create_for_app(cols, rows, notify)
+}
+
+/// After a process exited: tell terminal apps whose program is gone.
+pub fn pty_hangups() {
+    term::hangups();
+}
+
+/// Make process `pid` the session leader and foreground group of pty `id`
+/// (it is about to start on it, U5).
+pub fn bind_pty(id: u32, pid: u64) {
+    term::bind(id, pid);
+}
+
+/// A terminal app's read of pty `id`'s master (`master`) or a native
+/// program's read of its slave: `Ok(0)` once the other side is gone, and
+/// `Again` when the master has nothing yet (the app polls it).
+pub fn pty_read(id: u32, master: bool, buf: &mut [u8]) -> Result<usize, Errno> {
+    let flags = if master { o::NONBLOCK } else { 0 };
+    match term::read(id, master, flags, buf) {
+        Ok(n) => Ok(n as usize),
+        Err(EIO) => Ok(0),
+        Err(EAGAIN | EINTR) => Err(Errno::Again),
+        Err(_) => Err(Errno::Inval),
+    }
+}
+
+/// Write to pty `id`'s master (keys from a terminal app) or slave (a
+/// native program's output); waits for room.
+pub fn pty_write(id: u32, master: bool, data: &[u8]) -> Result<usize, Errno> {
+    match term::write(id, master, 0, data) {
+        Ok(n) => Ok(n as usize),
+        Err(EAGAIN | EINTR) => Err(Errno::Again),
+        Err(_) => Err(Errno::Inval),
+    }
+}
+
+/// Resize pty `id` (`SIGWINCH` to its foreground group).
+pub fn pty_resize(id: u32, cols: u16, rows: u16) -> Result<(), Errno> {
+    term::set_size(id, cols, rows).map_err(|_| Errno::Inval)
+}
+
 /// A process's descriptors, for a debug dump: `fd:object/flags`.
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 pub fn debug_fds(p: &proc::Process) -> String {
@@ -592,6 +689,11 @@ fn dispatch(n: u64, a: [u64; 6], regs: &dyn Fn() -> UserRegs) -> R {
             Ok(0)
         }
         nr::getppid => Ok(proc::with_current(|p| p.ppid).unwrap_or(0)),
+        nr::capget => capget(a0, a1),
+        // There is one user and no capability checks: dropping some has
+        // nothing to change (htop drops all it doesn't need at start).
+        nr::capset => Ok(0),
+        nr::prctl => prctl(a0, a1),
         nr::getgroups => Ok(0),
         // Everything runs as root: the filesystem ids were and stay 0.
         nr::setfsuid | nr::setfsgid => Ok(0),
@@ -659,6 +761,70 @@ fn capability(norm: &Normal) -> Result<(Handle, Node, Rights, &str), i32> {
 /// `EROFS` for a write through the read-only root, else `EACCES`.
 fn no_write(h: Handle) -> i32 {
     if h == handles::ROOT { EROFS } else { EACCES }
+}
+
+/// `capget` (htop, through libcap): versions 2 and 3 of the header; the
+/// process holds every capability (it is root, and Jako checks none).
+fn capget(hdr: u64, data: u64) -> R {
+    const V1: u32 = 0x1998_0330;
+    const V2: u32 = 0x2007_1026;
+    const V3: u32 = 0x2008_0522;
+    let h = copy_in(hdr, 4)?;
+    let version = h.first_chunk::<4>().map_or(0, |b| u32::from_le_bytes(*b));
+    let words = match version {
+        V1 => 1,
+        V2 | V3 => 2,
+        _ => {
+            copy_out(hdr, &V3.to_le_bytes())?;
+            return if data == 0 { Ok(0) } else { Err(EINVAL) };
+        }
+    };
+    if data == 0 {
+        return Ok(0);
+    }
+    // `{effective, permitted, inheritable}` per 32 capabilities.
+    let all = [u32::MAX, 0x1FF];
+    let mut out = alloc::vec::Vec::new();
+    for w in all.iter().take(words) {
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    copy_out(data, &out)?;
+    Ok(0)
+}
+
+/// `prctl`: the options programs set at start; each is accepted and
+/// changes nothing Jako enforces.
+fn prctl(option: u64, arg: u64) -> R {
+    const PR_GET_KEEPCAPS: u64 = 7;
+    const PR_SET_KEEPCAPS: u64 = 8;
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    const PR_GET_SECUREBITS: u64 = 27;
+    const PR_SET_SECUREBITS: u64 = 28;
+    const PR_CAPBSET_READ: u64 = 23;
+    const PR_CAPBSET_DROP: u64 = 24;
+    const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    const PR_GET_NO_NEW_PRIVS: u64 = 39;
+    const PR_CAP_AMBIENT: u64 = 47;
+    match option {
+        PR_CAPBSET_READ => Ok(u64::from(arg < 41)),
+        PR_GET_NAME => {
+            let args = proc::with_current(|p| p.args.clone()).unwrap_or_default();
+            let prog = args.split(' ').next().unwrap_or("");
+            let base = prog.rsplit('/').next().unwrap_or(prog).as_bytes();
+            let mut name = [0u8; 16];
+            let n = base.len().min(15);
+            name[..n].copy_from_slice(&base[..n]);
+            copy_out(arg, &name)?;
+            Ok(0)
+        }
+        PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_GET_NO_NEW_PRIVS => Ok(0),
+        PR_SET_KEEPCAPS | PR_SET_NAME | PR_SET_SECUREBITS | PR_CAPBSET_DROP
+        | PR_SET_NO_NEW_PRIVS | PR_CAP_AMBIENT => Ok(0),
+        _ => Err(EINVAL),
+    }
 }
 
 fn openat(dirfd: u64, path_ptr: u64, flags: u64) -> R {
@@ -1606,10 +1772,8 @@ fn sigaltstack(ss: u64, old: u64) -> R {
 fn clock_ns(clock: u64) -> Result<u64, i32> {
     use abi::clock::*;
     match clock {
-        // No RTC yet: the realtime clock counts from boot, like the native one.
-        REALTIME | MONOTONIC | MONOTONIC_RAW | REALTIME_COARSE | MONOTONIC_COARSE | BOOTTIME => {
-            Ok(arch::timer::now_ns())
-        }
+        REALTIME | REALTIME_COARSE => Ok(crate::clock::realtime_ns()),
+        MONOTONIC | MONOTONIC_RAW | MONOTONIC_COARSE | BOOTTIME => Ok(arch::timer::now_ns()),
         _ => Err(EINVAL),
     }
 }
@@ -1630,7 +1794,7 @@ fn clock_getres(clock: u64, out: u64) -> R {
 
 fn gettimeofday(tv: u64, tz: u64) -> R {
     if tv != 0 {
-        copy_out(tv, &abi::timespec(arch::timer::now_ns(), 1000))?;
+        copy_out(tv, &abi::timespec(crate::clock::realtime_ns(), 1000))?;
     }
     if tz != 0 {
         copy_out(tz, &[0; 8])?;
@@ -1639,7 +1803,7 @@ fn gettimeofday(tv: u64, tz: u64) -> R {
 }
 
 fn time(out: u64) -> R {
-    let s = arch::timer::now_ns() / 1_000_000_000;
+    let s = crate::clock::realtime_ns() / 1_000_000_000;
     if out != 0 {
         copy_out(out, &s.to_le_bytes())?;
     }

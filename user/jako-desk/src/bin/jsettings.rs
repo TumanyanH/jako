@@ -13,6 +13,9 @@
 //!   restored, which is a change too, so nothing is ever lost;
 //! - "Defaults" removes the file, so the defaults apply again.
 //!
+//! - "This computer" is the hardware report (M13a): CPU, memory,
+//!   firmware, ACPI, disks and USB devices.
+//!
 //! After a change it tells the compositor, which applies the theme and the
 //! clock at once. Keys do what the buttons do: `1`..`9` pick a theme, `c`
 //! switches the clock, `r` restores the latest version, `d` resets.
@@ -131,6 +134,22 @@ fn restore(n: u32) -> Result<(), Errno> {
     save(&text)
 }
 
+fn computer() -> String {
+    let mut buf = vec![0u8; 2048];
+    match sys::hw_report(&mut buf) {
+        // One screen line each: a long CPU name is cut, not wrapped.
+        Ok(n) => String::from_utf8_lossy(buf.get(..n.min(buf.len())).unwrap_or(&[]))
+            .lines()
+            .map(|l| match l.char_indices().nth(40) {
+                Some((i, _)) => alloc::format!("{}...", &l[..i]),
+                None => String::from(l),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => alloc::format!("(hardware report: {e:?})"),
+    }
+}
+
 fn diff() -> String {
     let mut buf = vec![0u8; 4096];
     match sys::cfg_diff(handles::ROOT, &mut buf) {
@@ -183,10 +202,9 @@ fn tree(status: &str) -> Node {
     hist.push(Node::Spacer);
     rows.push(Node::Text(alloc::format!("Versions kept: {}", vs.len())));
     rows.push(Node::Row(hist));
-    rows.push(Node::Text(String::from(
-        "Keys: 1-9 theme, c clock,\nr restore, d defaults",
-    )));
     rows.push(Node::Text(String::from(status)));
+    rows.push(Node::Text(String::from("This computer:")));
+    rows.push(Node::Text(computer()));
     rows.push(Node::Text(String::from("Changes (cfg diff):")));
     rows.push(Node::Mono(diff()));
     Node::Column(rows)

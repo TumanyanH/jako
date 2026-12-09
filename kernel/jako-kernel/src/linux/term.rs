@@ -37,6 +37,11 @@ struct Pty {
     fg: u64,
     /// A slave has been opened (before that the master doesn't hang up).
     slave_opened: bool,
+    /// A terminal app's pipe told when output arrives for the master and
+    /// when the program's side closes (U5).
+    notify: Option<crate::pipe::PipeId>,
+    /// The hang-up was told.
+    hung_told: bool,
 }
 
 static PTYS: IrqSpinLock<Vec<Option<Pty>>> = IrqSpinLock::new(Vec::new());
@@ -50,7 +55,10 @@ fn with_pty<T>(id: u32, f: impl FnOnce(&mut Pty) -> T) -> Result<T, i32> {
 }
 
 fn end_held(id: u32, master: bool) -> bool {
-    exec::any_desc(|d| d.object == KernelObject::Pty { id, master })
+    let object = KernelObject::Pty { id, master };
+    // A Linux descriptor, or a native handle (a terminal app's master, a
+    // native program's console, U5).
+    exec::any_desc(|d| d.object == object) || proc::any_handle(&object)
 }
 
 /// `makedev(major, minor)` as Linux encodes `st_rdev`.
@@ -213,42 +221,7 @@ fn install(object: KernelObject, flags: u64, path: String) -> R {
 pub fn open(s: Special, flags: u64) -> R {
     match s {
         Special::Ptmx => {
-            let id = {
-                // A slot whose ends nobody holds is reused.
-                let free: Vec<usize> = PTYS
-                    .lock()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p.is_some())
-                    .map(|(i, _)| i)
-                    .collect();
-                let reuse = free.into_iter().find(|&i| {
-                    !exec::any_desc(
-                        |d| matches!(d.object, KernelObject::Pty { id, .. } if id as usize == i),
-                    )
-                });
-                let pty = Pty {
-                    tty: Tty::new(),
-                    speeds: [0x00, 0x96, 0, 0, 0x00, 0x96, 0, 0],
-                    locked: true,
-                    session: 0,
-                    fg: 0,
-                    slave_opened: false,
-                };
-                let mut t = PTYS.lock();
-                match reuse {
-                    Some(i) => {
-                        if let Some(slot) = t.get_mut(i) {
-                            *slot = Some(pty);
-                        }
-                        i as u32
-                    }
-                    None => {
-                        t.push(Some(pty));
-                        (t.len() - 1) as u32
-                    }
-                }
-            };
+            let id = create(true);
             install(
                 KernelObject::Pty { id, master: true },
                 flags,
@@ -261,6 +234,123 @@ pub fn open(s: Special, flags: u64) -> R {
             open_slave(ctty, flags | o::NOCTTY)
         }
     }
+}
+
+/// A new pty, `locked` as `/dev/ptmx` leaves it (until `TIOCSPTLCK`) or
+/// not. Returns its number.
+fn create(locked: bool) -> u32 {
+    // A slot whose ends nobody holds is reused.
+    let used: Vec<usize> = PTYS
+        .lock()
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    let reuse = used
+        .into_iter()
+        .find(|&i| !end_held(i as u32, true) && !end_held(i as u32, false));
+    let pty = Pty {
+        tty: Tty::new(),
+        speeds: [0x00, 0x96, 0, 0, 0x00, 0x96, 0, 0],
+        locked,
+        session: 0,
+        fg: 0,
+        slave_opened: false,
+        notify: None,
+        hung_told: false,
+    };
+    let mut t = PTYS.lock();
+    match reuse {
+        Some(i) => {
+            if let Some(slot) = t.get_mut(i) {
+                *slot = Some(pty);
+            }
+            i as u32
+        }
+        None => {
+            t.push(Some(pty));
+            (t.len() - 1) as u32
+        }
+    }
+}
+
+// ---- For terminal apps (U5) ------------------------------------------------
+
+/// A new pty for a terminal app, `cols` x `rows`, its slave ready to be
+/// opened. `notify` gets [`jako_abi::keys::PTY_READY`] when output
+/// arrives for an empty master and when the program's side closes.
+pub fn create_for_app(cols: u16, rows: u16, notify: crate::pipe::PipeId) -> u32 {
+    let id = create(false);
+    let _ = with_pty(id, |p| {
+        p.tty.winsize = Winsize {
+            rows,
+            cols,
+            ..Winsize::default()
+        };
+        p.notify = Some(notify);
+    });
+    id
+}
+
+fn tell(pipe: Option<crate::pipe::PipeId>) {
+    if let Some(pipe) = pipe {
+        let _ = crate::pipe::write(pipe, &jako_abi::keys::PTY_READY.to_le_bytes());
+    }
+}
+
+/// After a process exited: tell terminal apps whose program side is now
+/// closed (U5).
+pub fn hangups() {
+    let watched: Vec<u32> = PTYS
+        .lock()
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.as_ref()
+                .is_some_and(|p| p.notify.is_some() && p.slave_opened && !p.hung_told)
+        })
+        .map(|(i, _)| i as u32)
+        .collect();
+    for id in watched {
+        if !end_held(id, false) {
+            let pipe = with_pty(id, |p| {
+                p.hung_told = true;
+                p.notify
+            })
+            .ok()
+            .flatten();
+            tell(pipe);
+        }
+    }
+}
+
+/// Make the process `pid` (about to start on pty `id`) its session leader
+/// and foreground group: what `setsid` and opening the slave would do.
+pub fn bind(id: u32, pid: u64) {
+    let _ = with_pty(id, |p| {
+        p.session = pid;
+        p.fg = pid;
+        p.slave_opened = true;
+    });
+}
+
+/// Change pty `id`'s window size; its foreground group gets `SIGWINCH`.
+pub fn set_size(id: u32, cols: u16, rows: u16) -> Result<(), i32> {
+    let (changed, fg) = with_pty(id, |p| {
+        let w = Winsize {
+            rows,
+            cols,
+            ..p.tty.winsize
+        };
+        let c = p.tty.winsize != w;
+        p.tty.winsize = w;
+        (c, p.fg)
+    })?;
+    if changed && fg != 0 {
+        signal_group(fg, SIGWINCH);
+    }
+    Ok(())
 }
 
 fn open_slave(id: u32, flags: u64) -> R {
@@ -321,7 +411,7 @@ fn wait_tick(nonblock: bool) -> Result<(), i32> {
     if sig::signal_pending() {
         return Err(EINTR);
     }
-    proc::sleep_ticks(1);
+    proc::poll_wait();
     Ok(())
 }
 
@@ -384,10 +474,17 @@ pub fn write(id: u32, master: bool, flags: u64, data: &[u8]) -> R {
                 let room = p.tty.input_room();
                 (room > 0).then(|| {
                     let n = room.min(data.len());
-                    (n, p.tty.input(&data[..n]), p.fg)
+                    let before = p.tty.master_pending();
+                    let raised = p.tty.input(&data[..n]);
+                    // Echo is output for the master too.
+                    let wake = (before == 0 && p.tty.master_pending() > 0)
+                        .then_some(p.notify)
+                        .flatten();
+                    (n, raised, p.fg, wake)
                 })
             })?;
-            if let Some((n, raised, fg)) = done {
+            if let Some((n, raised, fg, wake)) = done {
+                tell(wake);
                 for r in raised {
                     signal_group(fg, r.signal());
                 }
@@ -397,7 +494,15 @@ pub fn write(id: u32, master: bool, flags: u64, data: &[u8]) -> R {
             if !end_held(id, true) {
                 return Err(EIO);
             }
-            let n = with_pty(id, |p| p.tty.output(data))?;
+            let (n, wake) = with_pty(id, |p| {
+                let before = p.tty.master_pending();
+                let n = p.tty.output(data);
+                let wake = (before == 0 && p.tty.master_pending() > 0)
+                    .then_some(p.notify)
+                    .flatten();
+                (n, wake)
+            })?;
+            tell(wake);
             if n > 0 {
                 return Ok(n as u64);
             }

@@ -129,7 +129,38 @@ pub fn dispatch(number: u64, a: [u64; 6]) -> Result<u64, Errno> {
         sys::DISPLAY => display(a[0], a[1], a[2], a[3], a[4]),
         sys::UNDO_STATUS => undo_status(a[0], a[1], a[2]),
         sys::CFG_DIFF => cfg_diff(a[0], a[1], a[2]),
+        sys::HW_REPORT => {
+            let text = crate::hw::report();
+            let n = len(a[1], text.len())?;
+            copy_out(a[0], text.as_bytes().get(..n).unwrap_or(&[]))?;
+            Ok(text.len() as u64)
+        }
+        sys::INSTALL => {
+            let text = match a[0] {
+                0 => crate::install::list(),
+                1 => {
+                    let mut log = alloc::string::String::new();
+                    let r = crate::install::run(a[1] as usize, &mut |step| {
+                        println!("jako: install: {step}");
+                        log.push_str(step);
+                        log.push('\n');
+                    });
+                    if let Err(e) = r {
+                        log.push_str("error: ");
+                        log.push_str(&e);
+                        log.push('\n');
+                    }
+                    log
+                }
+                _ => return Err(Errno::Inval),
+            };
+            let n = len(a[3], text.len())?;
+            copy_out(a[2], text.as_bytes().get(..n).unwrap_or(&[]))?;
+            Ok(text.len() as u64)
+        }
         sys::LAUNCH => launch(a[0], a[1], a[2]),
+        sys::PTY_SPAWN => pty_spawn(a[0], a[1], a[2], a[3]),
+        sys::PTY_SIZE => pty_size(a[0], a[1]),
         _ => Err(Errno::NoSys),
     }
 }
@@ -154,10 +185,13 @@ fn write(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
             Ok(done as u64)
         }
         KernelObject::Dir(_) => Err(Errno::IsDir),
-        // Linux-only objects (M9d) are never in a native handle table.
-        KernelObject::Pty { .. } | KernelObject::EventFd(_) | KernelObject::Epoll(_) => {
-            Err(Errno::Inval)
+        // A terminal app's master, or a native program's console (U5).
+        KernelObject::Pty { id, master } => {
+            let data = copy_in(ptr, len(n, MAX_IO)?)?;
+            Ok(crate::linux::pty_write(id, master, &data)? as u64)
         }
+        // Linux-only objects (M9d) are never in a native handle table.
+        KernelObject::EventFd(_) | KernelObject::Epoll(_) => Err(Errno::Inval),
     }
 }
 
@@ -183,9 +217,14 @@ fn read(h: u64, ptr: u64, n: u64) -> Result<u64, Errno> {
             return Ok(got as u64);
         }
         KernelObject::Dir(_) => return Err(Errno::IsDir),
+        KernelObject::Pty { id, master } => {
+            let mut buf = vec![0u8; len(n, MAX_IO)?];
+            let got = crate::linux::pty_read(id, master, &mut buf)?;
+            copy_out(ptr, buf.get(..got).unwrap_or(&[]))?;
+            return Ok(got as u64);
+        }
         KernelObject::Console
         | KernelObject::Display
-        | KernelObject::Pty { .. }
         | KernelObject::EventFd(_)
         | KernelObject::Epoll(_) => return Err(Errno::Inval),
     };
@@ -262,9 +301,13 @@ fn stat_of(object: &KernelObject) -> Result<Stat, Errno> {
             version: 1,
         }),
         KernelObject::Dir(node) | KernelObject::File { node, .. } => vfs::stat(*node, &mut ()),
-        KernelObject::Pty { .. } | KernelObject::EventFd(_) | KernelObject::Epoll(_) => {
-            Err(Errno::Inval)
-        }
+        KernelObject::Pty { id, .. } => Ok(Stat {
+            kind: FileKind::CharDevice,
+            ino: u64::from(*id),
+            size: 0,
+            version: 1,
+        }),
+        KernelObject::EventFd(_) | KernelObject::Epoll(_) => Err(Errno::Inval),
     }
 }
 
@@ -364,9 +407,8 @@ fn unlink(dir_h: u64, path_ptr: u64, path_len: u64) -> Result<u64, Errno> {
 
 fn clock(id: u64) -> Result<u64, Errno> {
     match id {
-        x if x == ClockId::Monotonic as u64 || x == ClockId::Realtime as u64 => {
-            Ok(arch::timer::now_ns())
-        }
+        x if x == ClockId::Monotonic as u64 => Ok(arch::timer::now_ns()),
+        x if x == ClockId::Realtime as u64 => Ok(crate::clock::realtime_ns()),
         _ => Err(Errno::Inval),
     }
 }
@@ -466,6 +508,60 @@ fn launch(h: u64, app: u64, app_len: u64) -> Result<u64, Errno> {
     let name = copy_in(app, len(app_len, 64)?)?;
     let name = core::str::from_utf8(&name).map_err(|_| Errno::Inval)?;
     crate::desktop::launch(name).map(u64::from)
+}
+
+/// Split a `pty_spawn` size into columns and rows (each at least 1).
+fn pty_cells(size: u64) -> Result<(u16, u16), Errno> {
+    let (cols, rows) = ((size & 0xFFFF) as u16, ((size >> 16) & 0xFFFF) as u16);
+    if cols == 0 || rows == 0 || size >> 32 != 0 {
+        return Err(Errno::Inval);
+    }
+    Ok((cols, rows))
+}
+
+fn pty_spawn(cmd: u64, cmd_len: u64, size: u64, notify: u64) -> Result<u64, Errno> {
+    let (cols, rows) = pty_cells(size)?;
+    let KernelObject::Pipe(notify) = object(notify, Rights::WRITE)? else {
+        return Err(Errno::Inval);
+    };
+    let cmd = copy_in(cmd, len(cmd_len, 4096)?)?;
+    let cmd = core::str::from_utf8(&cmd).map_err(|_| Errno::Inval)?;
+    let (path, args) = cmd.trim().split_once(' ').unwrap_or((cmd.trim(), ""));
+    if path.is_empty() {
+        return Err(Errno::Inval);
+    }
+    // Take the master first: a program that writes at once must find it.
+    let id = crate::linux::pty_create(cols, rows, notify);
+    let master = KernelObject::Pty { id, master: true };
+    let h = proc::with_current(|p| {
+        p.handles
+            .insert(master, Rights::READ.with(Rights::WRITE))
+            .map_err(cap_err)
+    })
+    .ok_or(Errno::Inval)??;
+    // Its programs join the caller's session.
+    let session = proc::with_current(|p| p.session).ok_or(Errno::Inval)?;
+    let before = proc::default_session();
+    proc::set_default_session(session);
+    let r = crate::linux::spawn_on_pty(id, path, args, jako_core::sched::Class::Normal);
+    proc::set_default_session(before);
+    if let Err(e) = r {
+        let _ = proc::with_current(|p| p.handles.remove(h));
+        return Err(match e {
+            proc::SpawnError::NotFound => Errno::NoEnt,
+            _ => Errno::NoMem,
+        });
+    }
+    Ok(u64::from(h.0))
+}
+
+fn pty_size(h: u64, size: u64) -> Result<u64, Errno> {
+    let KernelObject::Pty { id, master: true } = object(h, Rights::WRITE)? else {
+        return Err(Errno::Inval);
+    };
+    let (cols, rows) = pty_cells(size)?;
+    crate::linux::pty_resize(id, cols, rows)?;
+    Ok(0)
 }
 
 fn undo_status(h: u64, out: u64, out_len: u64) -> Result<u64, Errno> {

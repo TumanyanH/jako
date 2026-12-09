@@ -470,7 +470,7 @@ pub fn wait4(pid: u64, wstatus: u64, options: u64, rusage: u64) -> R {
             }
             proc::Waited::Running if options & WNOHANG != 0 => return Ok(0),
             proc::Waited::Running if super::sig::signal_pending() => return Err(EINTR),
-            proc::Waited::Running => proc::sleep_ticks(1),
+            proc::Waited::Running => proc::poll_wait(),
         }
     }
 }
@@ -617,6 +617,18 @@ pub fn spawn_path(
     args: &str,
     class: jako_core::sched::Class,
 ) -> Result<ThreadId, SpawnError> {
+    spawn_path_on(path, args, class, None)
+}
+
+/// [`spawn_path`], on pty `term` if given (U5): descriptors 0, 1 and 2 are
+/// its slave end, it is the controlling terminal, the process leads its
+/// session and foreground group, and `TERM` names the emulator.
+pub fn spawn_path_on(
+    path: &str,
+    args: &str,
+    class: jako_core::sched::Class,
+    term: Option<u32>,
+) -> Result<ThreadId, SpawnError> {
     let session = proc::default_session();
     let root = crate::namespace::root(session, crate::namespace::View::Linux)
         .map_err(SpawnError::Namespace)?;
@@ -630,14 +642,25 @@ pub fn spawn_path(
     })?;
     let mut argv: Vec<&[u8]> = vec![path.as_bytes()];
     argv.extend(args.split_whitespace().map(str::as_bytes));
-    let envp: Vec<&[u8]> = ENV.iter().map(|e| e.as_bytes()).collect();
+    let mut envp: Vec<&[u8]> = ENV.iter().map(|e| e.as_bytes()).collect();
+    if term.is_some() {
+        envp.extend(TERM_ENV.iter().map(|e| e.as_bytes()));
+    }
     let sp = push_stack(&mut l, &argv, &envp).map_err(|_| SpawnError::ArgsTooLong)?;
     let mut fds = FdTable::new(MAX_FDS);
-    let console = |acc| Desc {
-        object: KernelObject::Console,
-        flags: acc,
-        pos: 0,
-        path: String::from("/dev/console"),
+    let console = |acc| match term {
+        Some(id) => Desc {
+            object: KernelObject::Pty { id, master: false },
+            flags: o::RDWR,
+            pos: 0,
+            path: alloc::format!("/dev/pts/{id}"),
+        },
+        None => Desc {
+            object: KernelObject::Console,
+            flags: acc,
+            pos: 0,
+            path: String::from("/dev/console"),
+        },
     };
     for acc in [o::RDONLY, o::WRONLY, o::WRONLY] {
         fds.open(console(acc), false)
@@ -654,7 +677,7 @@ pub fn spawn_path(
         alarm_every: 0,
         pgid: 0,
         sid: 0,
-        ctty: None,
+        ctty: term,
         stopped: None,
         report: None,
     };
@@ -670,5 +693,6 @@ pub fn spawn_path(
         all,
         class,
         Box::new(Task::new(linux, ThreadSig::default())),
+        term,
     )
 }

@@ -257,23 +257,49 @@ fn decode(k: &mut Kbd, byte: u8) -> Option<u16> {
         k.power_off = true;
         return None;
     }
-    if release || extended {
+    if release {
         return None;
     }
+    use jako_abi::keys as K;
+    let ctrl_alt = if k.ctrl { K::CTRL } else { 0 } | if k.alt { K::ALT } else { 0 };
+    let shift = if k.shift { K::SHIFT } else { 0 };
+    // Keys Shift doesn't change carry it as a modifier (U5).
+    let with_mods = |c: u16| Some(c | ctrl_alt | shift);
+    if extended {
+        return match code {
+            0x48 => with_mods(K::UP),
+            0x50 => with_mods(K::DOWN),
+            0x4B => with_mods(K::LEFT),
+            0x4D => with_mods(K::RIGHT),
+            0x47 => with_mods(K::HOME),
+            0x4F => with_mods(K::END),
+            0x49 => with_mods(K::PAGE_UP),
+            0x51 => with_mods(K::PAGE_DOWN),
+            0x52 => with_mods(K::INSERT),
+            0x53 => with_mods(K::DELETE),
+            // Keypad Enter and /.
+            0x1C => with_mods(K::ENTER),
+            0x35 => Some(u16::from(b'/') | ctrl_alt),
+            _ => None,
+        };
+    }
     match code {
-        0x01 => Some(jako_abi::keys::ESCAPE),
-        0x0E => Some(jako_abi::keys::BACKSPACE),
-        0x0F => Some(jako_abi::keys::TAB),
-        0x1C => Some(jako_abi::keys::ENTER),
-        0x58 => Some(jako_abi::keys::UNDO),
+        0x01 => with_mods(K::ESCAPE),
+        0x0E => with_mods(K::BACKSPACE),
+        0x0F => with_mods(K::TAB),
+        0x1C => with_mods(K::ENTER),
+        0x58 => Some(K::UNDO),
         // F1..F4: workspaces (U3).
-        0x3B..=0x3E => Some(jako_abi::keys::WORKSPACE + u16::from(code - 0x3B)),
-        // F5, F6: start Files, Settings (U4).
-        0x3F..=0x40 => Some(jako_abi::keys::LAUNCH + u16::from(code - 0x3F)),
+        0x3B..=0x3E => Some(K::WORKSPACE + u16::from(code - 0x3B)),
+        // F5, F6, F7: start Files, Settings, Terminal (U4, U5).
+        0x3F..=0x41 => Some(K::LAUNCH + u16::from(code - 0x3F)),
+        // F8, F9, F10 and F11 go to the app (U5).
+        0x42..=0x44 => with_mods(K::F8 + u16::from(code - 0x42)),
+        0x57 => with_mods(K::F8 + 3),
         c => SET1
             .iter()
             .find(|e| e.0 == c)
-            .map(|e| u16::from(if k.shift { e.2 } else { e.1 })),
+            .map(|e| u16::from(if k.shift { e.2 } else { e.1 }) | ctrl_alt),
     }
 }
 
@@ -294,6 +320,18 @@ pub fn init_ps2() -> Result<(), &'static str> {
     arch::ps2::enable_interrupts(on_ps2_byte)
 }
 
+/// One set-1 scancode byte from a USB keyboard (M13a; CPU 0's tick).
+pub fn usb_key_byte(byte: u8) {
+    on_ps2_byte(byte, false);
+}
+
+/// A USB mouse report (M13a): buttons, and motion with y growing down.
+pub fn usb_pointer(buttons: u8, dx: i32, dy: i32) {
+    if DESKTOP.load(Ordering::Relaxed) {
+        crate::undo::post_pointer(buttons & 7, dx, dy);
+    }
+}
+
 /// One byte from the i8042 (interrupt context).
 fn on_ps2_byte(byte: u8, mouse: bool) {
     if !DESKTOP.load(Ordering::Relaxed) {
@@ -312,7 +350,7 @@ fn on_ps2_byte(byte: u8, mouse: bool) {
     };
     if power_off {
         println!("jako: Ctrl+Alt+Delete: powering off");
-        arch::qemu::exit(arch::qemu::ExitCode::Success);
+        crate::power_off();
     }
     if let Some(c) = code {
         crate::undo::post_key(c);
@@ -355,6 +393,7 @@ fn on_mouse_byte(byte: u8) {
 /// The desktop part of CPU 0's tick: keyboard bytes (when not by
 /// interrupt) and the clock.
 fn desktop_tick() {
+    crate::usb::poll();
     let mut bytes = [0u8; 16];
     let n = if arch::ps2::irq_mode() {
         0
@@ -374,8 +413,8 @@ fn desktop_tick() {
         }
         if power_off {
             println!("jako: Ctrl+Alt+Delete: powering off");
-            // Under QEMU (isa-debug-exit) this exits; elsewhere it halts.
-            arch::qemu::exit(arch::qemu::ExitCode::Success);
+            // Under QEMU (isa-debug-exit) this exits; elsewhere ACPI S5.
+            crate::power_off();
         }
         for c in codes {
             crate::undo::post_key(c);

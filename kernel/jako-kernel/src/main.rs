@@ -13,25 +13,31 @@ use jako_arch_x86_64 as arch;
 mod console;
 mod blk;
 mod bootdisk;
+mod clock;
 mod data;
 mod demo;
 mod desktop;
 mod display;
 mod docs;
+mod hw;
 mod input;
+mod install;
 mod linux;
 mod namespace;
 mod pipe;
 // Until M3 boots a first user program, only the boot tests spawn processes.
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod proc;
+mod procfs;
 mod rng;
 mod spec;
+mod storage;
 mod syscall;
 #[cfg(feature = "test-boot")]
 mod tests;
 mod undo;
 mod upgrade;
+mod usb;
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
 mod user;
 mod vfs;
@@ -46,6 +52,11 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     // `cargo xtask test-boot` checks for this exact line on the serial console.
     println!("Jako");
     println!("jako: version {}", env!("CARGO_PKG_VERSION"));
+    hw::set_boot(&info);
+    match clock::init() {
+        Some(t) => println!("jako: RTC: {t} s since the epoch"),
+        None => println!("jako: RTC unreadable: wall-clock time counts from boot"),
+    }
     if let Some((name, version)) = info.bootloader {
         println!(
             "jako: booted by {name} {version}, firmware {:?}",
@@ -77,15 +88,17 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     }
     match blk::init(blk::Model::from_cmdline(arch::boot::cmdline())) {
         Ok(infos) => {
+            hw::set_disks(infos.iter().map(|i| (i.kind, i.bytes)).collect());
             for (disk, info) in infos.iter().enumerate() {
                 match info.model {
                     Some(m) => println!(
-                        "jako: virtio-blk disk {disk}: {} KiB, slow-media model {} MB/s, {} us",
+                        "jako: {} disk {disk}: {} KiB, slow-media model {} MB/s, {} us",
+                        info.kind,
                         info.bytes >> 10,
                         m.bytes_per_s / 1_000_000,
                         m.latency_ns / 1_000
                     ),
-                    None => println!("jako: virtio-blk disk {disk}: {} KiB", info.bytes >> 10),
+                    None => println!("jako: {} disk {disk}: {} KiB", info.kind, info.bytes >> 10),
                 }
                 // A disk's role comes from what is on it. A GPT with an
                 // EFI system partition is the boot disk (M12): its ESP
@@ -139,9 +152,17 @@ fn kernel_main(info: arch::BootInfo) -> ! {
     if let Some(line) = upgrade::on_boot() {
         println!("jako: upgrade: {line}");
     }
-    match input::init_ps2() {
-        Ok(()) => println!("jako: PS/2 keyboard and mouse on interrupts"),
-        Err(e) => println!("jako: PS/2 polled ({e})"),
+    if hw::i8042() {
+        match input::init_ps2() {
+            Ok(()) => println!("jako: PS/2 keyboard and mouse on interrupts"),
+            Err(e) => println!("jako: PS/2 polled ({e})"),
+        }
+    } else {
+        println!("jako: no PS/2 controller (FADT)");
+    }
+    let hids = usb::init();
+    if hids > 0 {
+        println!("jako: USB: {hids} HID device(s)");
     }
     let (w, h, real) = display::init();
     println!(
@@ -165,7 +186,14 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         if spec_on { "on" } else { "off" }
     );
     let cpus = proc::start_cpus();
-    print!("jako: {cpus} CPU(s) online");
+    print!(
+        "jako: {cpus} CPU(s) online, {}",
+        if arch::smp::x2apic() {
+            "x2APIC"
+        } else {
+            "xAPIC"
+        }
+    );
     for cpu in 0..cpus {
         if let Some(s) = arch::smp::sibling(cpu)
             && cpu < s
@@ -174,6 +202,10 @@ fn kernel_main(info: arch::BootInfo) -> ! {
         }
     }
     println!();
+    // The hardware report (M13a), also what Settings shows.
+    for l in hw::report().lines() {
+        println!("jako: hw: {l}");
+    }
 
     #[cfg(feature = "test-boot")]
     tests::run();
@@ -285,7 +317,6 @@ fn run_desktop() -> ! {
 }
 
 /// The value of option `key` (`key` ends with `=`) before `--`.
-#[cfg(not(feature = "test-boot"))]
 fn cmdline_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.split_whitespace()
         .take_while(|w| *w != "--")
@@ -392,6 +423,36 @@ fn run_first_program() -> (Cmdline<'static>, Option<proc::ExitReason>) {
         }
         proc::sleep_ticks(10);
     }
+}
+
+/// A run ended well: report success to QEMU, unless the command line asks
+/// to end through the firmware instead (M13a, `cargo xtask test-hw`):
+/// `jako.end=off` powers off through ACPI S5, `jako.end=reboot` resets
+/// through the FADT's reset register. Either is checked by QEMU exiting
+/// on its own (`-no-reboot`), with no debug-exit device attached.
+pub fn end_ok() -> ! {
+    match cmdline_value(arch::boot::cmdline(), "jako.end=") {
+        Some("off") => {
+            println!("jako: powering off through ACPI");
+            arch::power::power_off();
+            println!("jako: ACPI power-off failed");
+            arch::qemu::exit(arch::qemu::ExitCode::Failure)
+        }
+        Some("reboot") => {
+            println!("jako: resetting through ACPI");
+            arch::power::reboot()
+        }
+        _ => arch::qemu::exit(arch::qemu::ExitCode::Success),
+    }
+}
+
+/// Turn the machine off (Ctrl+Alt+Delete): QEMU's debug exit when it is
+/// there, then ACPI S5, then halt.
+pub fn power_off() -> ! {
+    arch::qemu::signal(arch::qemu::ExitCode::Success);
+    arch::power::power_off();
+    println!("jako: ACPI power-off failed: halting");
+    arch::cpu::halt_forever()
 }
 
 /// Stop the kernel. Test builds report `code` to QEMU so xtask can see it;

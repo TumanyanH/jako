@@ -10,27 +10,22 @@
 //! - a JakoFS partition ([`DATA_MIB`]) for `/cfg` and `/data`, left blank:
 //!   the kernel formats a blank partition of Jako's type on first boot.
 //!
-//! The FAT32 and GPT code is the kernel's own (`jako-disk`), so the image
-//! is written exactly as an upgrade will later rewrite it. Limine's BIOS
-//! stage is installed with `limine bios-install` at the end.
+//! The layout and the FAT32 and GPT code are the kernel's own
+//! (`jako_disk::install`), so the image is written exactly as the
+//! installer writes a disk and as an upgrade later rewrites it. Limine's
+//! BIOS stage is installed with `limine bios-install` at the end.
 
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use jako_disk::{Blocks, Part, SECTOR, boot, fat, gpt};
+use jako_disk::{Blocks, SECTOR, boot, gpt, install};
 
 use crate::Result;
 
-/// Size of the EFI system partition: room for [`boot::SLOTS`] debug
-/// generations (a kernel and an initramfs each).
-pub const ESP_MIB: u64 = 512;
 /// Size of the JakoFS partition.
 pub const DATA_MIB: u64 = 128;
-/// Where the ESP starts (1 MiB in, the usual alignment; Limine's BIOS
-/// stage goes in the gap before it).
-const ESP_START: u64 = 2048;
 
 /// A disk image file as a device.
 struct FileDev {
@@ -69,7 +64,8 @@ pub struct Limine<'a> {
 }
 
 /// Write the disk image `out`: generation 1 is `kernel` and `initramfs`
-/// with command line `cmdline` (`gen=1` is added).
+/// with command line `cmdline` (`gen=1` is added). The layout is
+/// `jako_disk::install`'s, the installer's own.
 pub fn build(
     out: &Path,
     kernel: &Path,
@@ -77,7 +73,29 @@ pub fn build(
     cmdline: &str,
     limine: &Limine<'_>,
 ) -> Result<PathBuf> {
-    let total = (ESP_START + (ESP_MIB + DATA_MIB) * 2048) + 2048;
+    let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (bootx64, sys) = (
+        read(&limine.dir.join("BOOTX64.EFI"))?,
+        read(&limine.dir.join("limine-bios.sys"))?,
+    );
+    let (k, i) = (read(kernel)?, read(initramfs)?);
+    let files = install::Files {
+        bootx64: &bootx64,
+        bootia32: None,
+        limine_bios_sys: &sys,
+        kernel: &k,
+        initramfs: &i,
+        cmdline,
+        bios: None,
+    };
+    write_image(out, &files, DATA_MIB)?;
+    bios_install(out, limine)?;
+    Ok(out.to_path_buf())
+}
+
+/// A fresh image of the right size with `files` on it.
+fn write_image(out: &Path, files: &install::Files<'_>, data_mib: u64) -> Result {
+    let total = install::sectors_for(data_mib);
     let _ = fs::remove_file(out);
     let f = fs::OpenOptions::new()
         .read(true)
@@ -89,73 +107,13 @@ pub fn build(
     f.set_len(total * SECTOR as u64)
         .map_err(|e| format!("{}: {e}", out.display()))?;
     let mut dev = FileDev { f, sectors: total };
-    let esp = gpt::Partition {
-        kind: gpt::ESP,
-        id: gpt::Guid::new(0x4A41_4B4F, 0x4553, 0x5031, [0x80, 0, 0, 0, 0, 0, 0, 1]),
-        first: ESP_START,
-        last: ESP_START + ESP_MIB * 2048 - 1,
-        name: String::from("Jako boot"),
-    };
-    let data = gpt::Partition {
-        kind: gpt::JAKOFS,
-        id: gpt::Guid::new(0x4A41_4B4F, 0x4441, 0x5431, [0x80, 0, 0, 0, 0, 0, 0, 2]),
-        first: esp.last + 1,
-        last: esp.last + DATA_MIB * 2048,
-        name: String::from("Jako data"),
-    };
-    let bios = gpt::Partition {
-        kind: gpt::BIOS_BOOT,
-        id: gpt::Guid::new(0x4A41_4B4F, 0x4249, 0x4F53, [0x80, 0, 0, 0, 0, 0, 0, 3]),
-        first: gpt::FIRST_USABLE,
-        last: ESP_START - 1,
-        name: String::from("BIOS boot"),
-    };
-    let disk_id = gpt::Guid::new(0x4A41_4B4F, 0x4449, 0x534B, [0x80, 0, 0, 0, 0, 0, 0, 0]);
-    // The BIOS boot partition is number 1 (`bios-install` below).
-    gpt::write(&mut dev, disk_id, &[bios, esp.clone(), data]).map_err(de("GPT"))?;
-    {
-        let mut p = Part::new(&mut dev, esp.first, esp.sectors()).map_err(de("ESP"))?;
-        fat::format(&mut p, "JAKO BOOT", 0x4A41_4B4F, esp.first as u32)
-            .map_err(de("format the ESP"))?;
-        let mut fs = fat::Fat::mount(&mut p).map_err(de("mount the ESP"))?;
-        let put = |fs: &mut fat::Fat<'_, Part<'_, FileDev>>, to: &str, from: &Path| -> Result {
-            let bytes = fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
-            fs.write_file(to, &bytes).map_err(de(to))
-        };
-        fs.mkdir_all("/EFI/BOOT").map_err(de("/EFI/BOOT"))?;
-        fs.mkdir_all("/boot/limine").map_err(de("/boot/limine"))?;
-        fs.mkdir_all(&boot::gen_dir(1)).map_err(de("/jako/gen-1"))?;
-        put(
-            &mut fs,
-            "/EFI/BOOT/BOOTX64.EFI",
-            &limine.dir.join("BOOTX64.EFI"),
-        )?;
-        put(
-            &mut fs,
-            "/boot/limine/limine-bios.sys",
-            &limine.dir.join("limine-bios.sys"),
-        )?;
-        put(&mut fs, &boot::kernel_path(1), kernel)?;
-        put(&mut fs, &boot::initramfs_path(1), initramfs)?;
-        let cmdline = format!("gen=1 {cmdline}");
-        // The manifest lets the running generation check its own files.
-        let manifest = boot::Manifest::of(
-            1,
-            cmdline.trim(),
-            &fs::read(kernel).map_err(|e| format!("{}: {e}", kernel.display()))?,
-            &fs::read(initramfs).map_err(|e| format!("{}: {e}", initramfs.display()))?,
-        );
-        fs.write_file(&boot::manifest_path(1), manifest.encode().as_bytes())
-            .map_err(de("manifest"))?;
-        let slot = boot::Slot {
-            generation: 1,
-            cmdline: String::from(cmdline.trim()),
-        };
-        let conf = boot::conf(1, 2, &[Some(slot), None, None])
-            .map_err(|_| String::from("the command line doesn't fit a limine.conf slot"))?;
-        fs.write_file(boot::CONF, &conf).map_err(de(boot::CONF))?;
-    }
-    drop(dev);
+    install::write(&mut dev, files, install::Ids::FIXED, data_mib, &mut |_| {})
+        .map_err(de("write the disk"))?;
+    Ok(())
+}
+
+fn bios_install(out: &Path, limine: &Limine<'_>) -> Result {
+    // The BIOS boot partition is number 1.
     let st = Command::new(limine.tool)
         .arg("bios-install")
         .arg(out)
@@ -170,7 +128,38 @@ pub fn build(
             String::from_utf8_lossy(&st.stderr).trim()
         ));
     }
-    Ok(out.to_path_buf())
+    Ok(())
+}
+
+/// Limine's BIOS stage for the installer's layout (M13b): the MBR boot
+/// code and stage 2 as `limine bios-install` writes them, taken from a
+/// scratch image (`dir/template.img`). They are the same for every disk
+/// with this layout, so the installer copies them instead of running
+/// `bios-install`.
+pub fn bios_stage(dir: &Path, limine: &Limine<'_>) -> Result<(Vec<u8>, Vec<u8>)> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let img = dir.join("template.img");
+    let sys = fs::read(limine.dir.join("limine-bios.sys")).map_err(|e| e.to_string())?;
+    let files = install::Files {
+        bootx64: b"-",
+        bootia32: None,
+        limine_bios_sys: &sys,
+        kernel: b"-",
+        initramfs: b"-",
+        cmdline: "",
+        bios: None,
+    };
+    write_image(&img, &files, 64)?;
+    bios_install(&img, limine)?;
+    let bytes = fs::read(&img).map_err(|e| format!("{}: {e}", img.display()))?;
+    let code = bytes[..440].to_vec();
+    let from = gpt::FIRST_USABLE as usize * SECTOR;
+    let mut stage2 = bytes[from..install::ESP_START as usize * SECTOR].to_vec();
+    while stage2.last() == Some(&0) {
+        stage2.pop();
+    }
+    let _ = fs::remove_file(&img);
+    Ok((code, stage2))
 }
 
 /// QEMU arguments that make `image` the boot disk (virtio, first in the

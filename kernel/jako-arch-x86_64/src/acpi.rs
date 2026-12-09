@@ -21,8 +21,8 @@ const WINDOW: u64 = 0xFFFF_FE00_0001_0000;
 const IOAPIC_VIRT: u64 = 0xFFFF_FE00_0000_1000;
 /// I/O APICs mapped at most.
 const MAX_IOAPICS: usize = 8;
-/// Largest table read.
-const MAX_TABLE: usize = 64 * 1024;
+/// Largest table read (DSDTs of real machines reach a few hundred KiB).
+const MAX_TABLE: usize = 4 << 20;
 const PAGE: u64 = 4096;
 
 static WINDOW_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -56,6 +56,24 @@ pub fn read_phys(phys: u64, out: &mut [u8]) -> bool {
     true
 }
 
+/// Write `data` to physical memory at `phys` (a device register the
+/// firmware named). False if a page could not be mapped.
+pub fn write_phys(phys: u64, data: &mut [u8]) -> bool {
+    let _g = WINDOW_LOCK.lock();
+    for (i, b) in data.iter().enumerate() {
+        let at = phys + i as u64;
+        let page = at & !(PAGE - 1);
+        if map_4k(WINDOW, page, Flags::KERNEL_MMIO).is_err() {
+            return false;
+        }
+        // SAFETY: WINDOW maps the page holding `at`; the write is volatile
+        // because it is device memory.
+        unsafe { core::ptr::write_volatile((WINDOW + (at - page)) as *mut u8, *b) };
+        let _ = unmap_4k(WINDOW);
+    }
+    true
+}
+
 /// A whole table at `phys`, if its header and checksum are valid.
 fn read_table(phys: u64) -> Option<Vec<u8>> {
     let mut h = [0u8; jako_acpi::HEADER];
@@ -72,6 +90,49 @@ fn read_table(phys: u64) -> Option<Vec<u8>> {
     }
     jako_acpi::table(&t)?;
     Some(t)
+}
+
+/// The table at physical address `phys` (the DSDT, which the FADT
+/// points at and the root table does not list).
+pub fn table_at(phys: u64) -> Option<Vec<u8>> {
+    read_table(phys)
+}
+
+/// Every table with `signature` (there can be many SSDTs).
+pub fn find_all(signature: &[u8; 4]) -> Vec<Vec<u8>> {
+    let Some((root, xsdt)) = root() else {
+        return Vec::new();
+    };
+    jako_acpi::root_entries(&root, xsdt)
+        .into_iter()
+        .filter_map(|p| {
+            let t = read_table(p)?;
+            (t.get(..4)? == signature).then_some(t)
+        })
+        .collect()
+}
+
+fn root() -> Option<(Vec<u8>, bool)> {
+    let rsdp_phys = crate::boot::rsdp()?;
+    let mut r = [0u8; 36];
+    if !read_phys(rsdp_phys, &mut r) {
+        return None;
+    }
+    let rsdp = jako_acpi::rsdp(&r)?;
+    if rsdp.xsdt != 0 {
+        Some((read_table(rsdp.xsdt)?, true))
+    } else {
+        Some((read_table(u64::from(rsdp.rsdt))?, false))
+    }
+}
+
+/// The FADT, read once.
+pub fn fadt() -> Option<&'static jako_acpi::Fadt> {
+    static FADT: Once<Option<jako_acpi::Fadt>> = Once::new();
+    if FADT.get().is_none() {
+        FADT.set(find(b"FACP").and_then(|t| jako_acpi::fadt(&t)));
+    }
+    FADT.get()?.as_ref()
 }
 
 /// The table with `signature`, found through the RSDP.

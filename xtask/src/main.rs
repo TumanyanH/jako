@@ -12,6 +12,7 @@ mod assets;
 mod corpus;
 mod demo;
 mod disk;
+mod hw;
 mod linux;
 mod spdx;
 mod upgrade;
@@ -59,6 +60,14 @@ commands:
                pass = banner + success exit
   test-upgrade M12: upgrades over many boots of one disk, with the power cut at
                each durable step and a trial that fails its health check
+  test-hw [NAME...]
+               M13a: the QEMU hardware matrix (pc/q35, BIOS/UEFI, virtio/AHCI/NVMe,
+               PS/2 or USB input, 1-8 CPUs, x2APIC); each run ends through ACPI
+               power-off or reset, with no debug-exit device
+  test-install [NAME...]
+               M13b: the installer ISO writes an empty 8 GiB disk (BIOS/UEFI x
+               virtio/AHCI/NVMe), which then boots alone, keeps /data, and boots
+               under the other firmware too
   bundle N     an update bundle carrying generation N of the current build
                (build/jako-bundle-N.img); `run --boot-disk=IMG --bundle=FILE`
                stages it, boots it on trial, and keeps it if it is healthy
@@ -118,6 +127,8 @@ environment:
   JAKO_LIMINE      limine host tool            (default: limine)
   JAKO_OVMF_DIR    OVMF firmware directory     (default: /usr/share/edk2/x64)
   JAKO_QEMU        QEMU binary                 (default: qemu-system-x86_64)
+  JAKO_MACHINE     QEMU machine, e.g. q35,i8042=off (default: q35)
+  JAKO_USB         set: attach an xHCI controller with a USB keyboard and mouse
   JAKO_BUSYBOX     static Linux busybox for /bin/busybox (default: the pinned
                    1.35.0 musl build, downloaded once into build/cache/)
   JAKO_OFFLINE     never download (test-boot then needs JAKO_BUSYBOX or the cache)
@@ -329,6 +340,8 @@ fn main() -> ExitCode {
         "run" => run(&opts),
         "test-boot" => test_boot(&opts),
         "test-upgrade" => upgrade::test_upgrade(&opts),
+        "test-hw" => hw::test_hw(&opts),
+        "test-install" => hw::test_install(&opts),
         "bundle" => {
             let generation = match opts.positional.as_slice() {
                 [n] => n.parse().map_err(|_| format!("bad generation `{n}`")),
@@ -448,6 +461,7 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("jako-desk", "jnote", "bin/jnote"),
     ("jako-desk", "jfiles", "bin/jfiles"),
     ("jako-desk", "jsettings", "bin/jsettings"),
+    ("jako-desk", "jterm", "bin/jterm"),
 ];
 
 /// Build the native ring-3 programs (the WASM runtime and the M8c desktop)
@@ -531,7 +545,7 @@ fn collect_tree(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> R
 /// Build `build/initramfs.tar`:
 /// - `initramfs/` from the source tree;
 /// - the native programs: `/sbin/wasmrt`, `/sbin/jwm`, `/bin/jsh`, `/bin/jnote`,
-///   `/bin/jfiles`, `/bin/jsettings`;
+///   `/bin/jfiles`, `/bin/jsettings`, `/bin/jterm`;
 /// - `/bin/*.wasm`;
 /// - `/bin/busybox`, the static Linux busybox for M9a (required for the
 ///   boot tests, `busybox_required`).
@@ -555,6 +569,7 @@ fn build_initramfs(busybox_required: bool, toolchain: bool) -> Result<PathBuf> {
         ));
     }
     files.extend(assets::themes()?);
+    files.extend(install_files()?);
     for (name, path) in apps {
         files.push((
             format!("bin/{name}.wasm"),
@@ -702,7 +717,14 @@ fn qemu_cmd(
     window: bool,
 ) -> Result<Command> {
     let mut cmd = Command::new(env_or("JAKO_QEMU", "qemu-system-x86_64"));
-    cmd.args(["-M", "q35", "-m", mem, "-smp", smp]);
+    let machine = env_or("JAKO_MACHINE", "q35");
+    cmd.args(["-M", &machine, "-m", mem, "-smp", smp]);
+    // M13a: USB input instead of (or besides) PS/2.
+    if std::env::var_os("JAKO_USB").is_some() {
+        cmd.args(["-device", "qemu-xhci,id=xhci"])
+            .args(["-device", "usb-kbd,bus=xhci.0"])
+            .args(["-device", "usb-mouse,bus=xhci.0"]);
+    }
     // A `.img` is a GPT boot disk (M12); anything else an ISO.
     if iso.extension().is_some_and(|e| e == "img") {
         cmd.args(disk::boot_args(iso));
@@ -1006,6 +1028,32 @@ fn demo_cmd(opts: &Opts) -> Result {
     demo::report(&root(), &res)?;
     println!("xtask: demo: wrote docs/results/M7.md and docs/results/M7.toml");
     Ok(())
+}
+
+/// What the installer copies (M13b), under `install/` in the image:
+/// Limine for UEFI (64- and 32-bit) and BIOS, and the BIOS boot code and
+/// stage 2 for the installer's layout.
+fn install_files() -> Result<Vec<(String, Vec<u8>)>> {
+    let tool = env_or("JAKO_LIMINE", "limine");
+    let dir = PathBuf::from(env_or("JAKO_LIMINE_DIR", "/usr/share/limine"));
+    let mut out = Vec::new();
+    for f in ["BOOTX64.EFI", "BOOTIA32.EFI", "limine-bios.sys"] {
+        let p = dir.join(f);
+        out.push((
+            format!("install/{f}"),
+            fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?,
+        ));
+    }
+    let (code, stage2) = disk::bios_stage(
+        &root().join("build/install"),
+        &disk::Limine {
+            dir: &dir,
+            tool: &tool,
+        },
+    )?;
+    out.push((String::from("install/bios-code.bin"), code));
+    out.push((String::from("install/bios-stage2.bin"), stage2));
+    Ok(out)
 }
 
 /// The bootable GPT disk image `out` (M12): generation 1 is the kernel and

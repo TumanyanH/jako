@@ -206,6 +206,22 @@ const TESTS: &[Test] = &[
         "u4_files_workspace_snapshot_and_restore",
         files_workspace_snapshot_and_restore,
     ),
+    (
+        "u5_terminal_edits_builds_and_runs_htop",
+        terminal_edits_builds_and_runs_htop,
+    ),
+    (
+        "u5_proc_shows_processes_cpu_and_memory",
+        proc_shows_processes,
+    ),
+    (
+        "m13a_hardware_matches_the_machine",
+        hardware_matches_the_machine,
+    ),
+    (
+        "m13b_install_writes_a_disk_that_boots",
+        install_writes_a_disk_that_boots,
+    ),
     ("m12_upgrade_boot", upgrade_boot),
     ("m11_data_survives_a_reboot", data_survives_a_reboot),
     (
@@ -251,7 +267,8 @@ pub fn run() -> ! {
         .split_whitespace()
         .find_map(|w| w.strip_prefix("test="));
     for (name, test) in TESTS {
-        if only.is_some_and(|p| !name.starts_with(p)) {
+        // `test=a,b`: any of the prefixes.
+        if only.is_some_and(|p| !p.split(',').any(|q| name.starts_with(q))) {
             continue;
         }
         print!("test {name} ... ");
@@ -427,7 +444,7 @@ fn on_double_fault(info: &arch::trap::ExceptionInfo) -> ! {
             "jako: all {} tests passed",
             RAN.load(core::sync::atomic::Ordering::Relaxed)
         );
-        arch::qemu::exit(ExitCode::Success)
+        crate::end_ok()
     } else {
         println!(
             "FAILED: double fault handler ran on {:#x}, not the IST stack",
@@ -1588,7 +1605,8 @@ fn settle() -> TestResult {
         proc::sleep_ticks(5);
         let now = proc::ticks();
         let m = desktop::marks().0;
-        let quiet = undo::pending() == 0 && crate::pipe::buffered() == 0 && !proc::user_busy();
+        let quiet =
+            undo::pending() == 0 && crate::pipe::buffered_named() == 0 && !proc::user_busy();
         if m != last || !quiet {
             last = m;
             since = now;
@@ -1597,7 +1615,10 @@ fn settle() -> TestResult {
         }
         ensure!(
             now - start < 30_000,
-            "the desktop did not settle within 30 s"
+            "the desktop did not settle within 30 s (undo pending {}, pipes {}, busy: {})",
+            undo::pending(),
+            crate::pipe::debug_buffered(),
+            proc::busy_list()
         );
     }
 }
@@ -2258,6 +2279,182 @@ fn expect_bb(session: u32, args: &str, want: &str) -> TestResult {
         status == 0 && out == want,
         "`{args}`: status {status}, output {out:?}, want {want:?}"
     );
+    Ok(())
+}
+
+/// U5 (ADR-0049): the synthetic `/proc` is enough for `ps` and `top`.
+/// A sleeping process shows up with its command line; `/proc/self`
+/// is the reader; the system-wide files parse.
+fn proc_shows_processes() -> TestResult {
+    let s = crate::namespace::BOOT_SESSION;
+    with_scheduler(|| {
+        let sleeper = proc::spawn_program_in(BUSYBOX, "sleep 30", Class::Normal, s)
+            .map_err(|e| alloc::format!("spawn sleep: {e:?}"))?;
+        let pid = proc::pid_of(sleeper).ok_or("the sleeper has no pid")?;
+        let r = (|| {
+            let (st, out) = busybox_in(s, "cat /proc/self/stat")?;
+            let fields: Vec<&str> = out.split(' ').collect();
+            ensure!(
+                st == 0 && fields.len() == 52 && fields.get(1) == Some(&"(busybox)"),
+                "/proc/self/stat: {out:?}"
+            );
+            let (_, out) = busybox_in(s, &alloc::format!("cat /proc/{pid}/cmdline"))?;
+            ensure!(
+                out == "/bin/busybox\0sleep\x0030\0",
+                "/proc/{pid}/cmdline: {out:?}"
+            );
+            let (_, out) = busybox_in(s, &alloc::format!("cat /proc/{pid}/status"))?;
+            ensure!(
+                out.contains("State:\tS (sleeping)")
+                    && out.contains(&alloc::format!("Pid:\t{pid}\n")),
+                "/proc/{pid}/status: {out:?}"
+            );
+            let (_, out) = busybox_in(s, "ls /proc")?;
+            ensure!(
+                out.lines().any(|l| l == "self")
+                    && out.lines().any(|l| l == alloc::format!("{pid}")),
+                "ls /proc: {out:?}"
+            );
+            let (st, out) = busybox_in(s, "ps")?;
+            ensure!(
+                st == 0 && out.lines().any(|l| l.contains("sleep 30")),
+                "ps: status {st}, {out:?}"
+            );
+            let (_, out) = busybox_in(s, "cat /proc/meminfo")?;
+            let total = out
+                .lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.trim().strip_suffix(" kB"))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            ensure!(total > 64 * 1024, "/proc/meminfo: {out:?}");
+            let (st, out) = busybox_in(s, "top -b -n 1")?;
+            ensure!(
+                st == 0 && out.contains("Mem:") && out.contains("sleep 30"),
+                "top: status {st}, {out:?}"
+            );
+            let (_, out) = busybox_in(s, "cat /proc/uptime /proc/loadavg")?;
+            ensure!(out.lines().count() == 2, "uptime and loadavg: {out:?}");
+            Ok(())
+        })();
+        let _ = proc::kill(sleeper);
+        r
+    })
+}
+
+/// M13a (`cargo xtask test-hw`): the machine is what QEMU was told to
+/// build. `hw.expect=a+b+...` lists what must hold: `x2apic` or `xapic`,
+/// `cpus=N`, `disk=KIND` (a disk on that bus, whose first sector reads),
+/// `ps2=0|1` (the FADT's 8042 flag), `usb-kbd` and `usb-mouse` (HID
+/// devices enumerated), `s5` (power-off values found), `reset` (the FADT
+/// has a reset register). Without `hw.expect` it only prints the report.
+/// M13b: on the live installer's boot (`jako.install`), install to the
+/// one empty disk and check its layout; on a boot of the installed disk,
+/// check that it is the boot disk running generation 1 with `/data` on
+/// its own JakoFS partition. `cargo xtask test-install` runs both.
+fn install_writes_a_disk_that_boots() -> TestResult {
+    if crate::install::live() {
+        let list = crate::install::list();
+        println!("m13b: disks:\n{}", list.trim_end());
+        let empty: Vec<_> = crate::install::targets()
+            .into_iter()
+            .filter(|t| t.holds == "empty" && !t.in_use)
+            .collect();
+        ensure!(empty.len() == 1, "{} empty disks, not 1", empty.len());
+        let disk = empty[0].disk;
+        ensure!(
+            !crate::data::attached(),
+            "the live system took a disk for /data"
+        );
+        let cmd = crate::install::installed_cmdline(arch::boot::cmdline());
+        ensure!(
+            !cmd.contains("jako.install") && !cmd.contains("install."),
+            "installed command line: {cmd}"
+        );
+        let mut steps = 0;
+        with_scheduler(|| {
+            crate::install::run(disk, &mut |s| {
+                steps += 1;
+                println!("m13b: {s}");
+            })
+        })?;
+        ensure!(steps >= 6, "{steps} steps");
+        let layout = crate::bootdisk::probe(disk).ok_or("no boot disk layout after install")?;
+        let data = layout.data.ok_or("no JakoFS partition")?;
+        ensure!(
+            (data.last + 1) * 512 + (1 << 20) + 34 * 512 >= crate::blk::capacity(disk).unwrap_or(0),
+            "the data partition does not take the rest of the disk"
+        );
+        ensure!(
+            crate::install::targets()[disk].holds == "Jako",
+            "the disk does not read as Jako"
+        );
+        println!("m13b: installed on disk {disk}: {cmd}");
+        Ok(())
+    } else {
+        ensure!(crate::bootdisk::attached(), "not booted from a boot disk");
+        ensure!(
+            crate::bootdisk::current() == Some(1),
+            "generation {:?}",
+            crate::bootdisk::current()
+        );
+        ensure!(crate::data::attached(), "no /data");
+        ensure!(
+            crate::data::disk() == crate::bootdisk::disk(),
+            "/data is not on the boot disk"
+        );
+        let (default, slots) =
+            crate::bootdisk::generations().map_err(|e| alloc::format!("{e:?}"))?;
+        ensure!(
+            default == 1 && slots[0].is_some(),
+            "limine.conf: default {default}"
+        );
+        println!("m13b: installed system running generation 1");
+        Ok(())
+    }
+}
+
+fn hardware_matches_the_machine() -> TestResult {
+    let report = crate::hw::report();
+    for l in report.lines() {
+        print!("\n  {l}");
+    }
+    print!("\n  ");
+    let Some(expect) = arch::boot::cmdline()
+        .split_whitespace()
+        .take_while(|w| *w != "--")
+        .find_map(|w| w.strip_prefix("hw.expect="))
+    else {
+        return Ok(());
+    };
+    let usb = crate::usb::devices();
+    for want in expect.split('+') {
+        let ok = match want.split_once('=') {
+            None => match want {
+                "x2apic" => arch::smp::x2apic(),
+                "xapic" => !arch::smp::x2apic(),
+                "usb-kbd" => usb.iter().any(|d| d.1 == "keyboard"),
+                "usb-mouse" => usb.iter().any(|d| d.1 == "mouse"),
+                "s5" => arch::power::s5().is_some(),
+                "reset" => arch::acpi::fadt().and_then(|f| f.reset).is_some(),
+                _ => return Err(alloc::format!("unknown expectation `{want}`")),
+            },
+            Some(("cpus", n)) => n.parse() == Ok(arch::smp::cpu_count()),
+            Some(("ps2", v)) => (v == "1") == crate::hw::i8042(),
+            Some(("disk", kind)) => {
+                let disks = crate::hw::disks();
+                let Some(i) = disks.iter().position(|d| d.0 == kind) else {
+                    return Err(alloc::format!("no {kind} disk: {disks:?}"));
+                };
+                let page = arch::mm::dma::DmaBuf::new(1).ok_or("no memory")?;
+                crate::blk::sectors(i, false, 0, &page, 512)
+                    .map_err(|e| alloc::format!("reading {kind} disk {i}: {e:?}"))?;
+                true
+            }
+            _ => return Err(alloc::format!("unknown expectation `{want}`")),
+        };
+        ensure!(ok, "expected `{want}`; the machine has:\n{report}");
+    }
     Ok(())
 }
 
@@ -3399,6 +3596,117 @@ fn undo_restores_the_window_layout() -> TestResult {
             press(keys::UNDO)?;
             same_screen(&screen()?, &before, "after undoing the move")?;
             Ok(())
+        })();
+        stop_desktop();
+        r
+    })
+}
+
+// ---- U5 ------------------------------------------------------------------
+
+/// A file in the desktop session's `/tmp` (the Linux view's `/tmp`).
+fn session_file(path: &str) -> Option<Vec<u8>> {
+    let tmp = vfs::session_tmp(desktop::session()).ok()?;
+    let node = vfs::resolve(vfs::Node::Tmp(tmp), path, &mut ()).ok()?;
+    let size = vfs::stat(node, &mut ()).ok()?.size as usize;
+    let mut buf = alloc::vec![0u8; size];
+    let n = vfs::read(node, 0, &mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+fn write_session_file(path: &str, data: &[u8]) -> TestResult {
+    use jako_abi::open_flags as f;
+    let tmp = vfs::session_tmp(desktop::session()).map_err(|e| alloc::format!("{e:?}"))?;
+    let n = vfs::open(
+        vfs::Node::Tmp(tmp),
+        path,
+        f::WRITE | f::CREATE | f::TRUNCATE,
+    )
+    .map_err(|e| alloc::format!("create {path}: {e:?}"))?;
+    vfs::write(n, 0, data).map_err(|e| alloc::format!("write {path}: {e:?}"))?;
+    Ok(())
+}
+
+/// Type `text` into the focused window, a key at a time: `\n` is Enter
+/// and `\x1b` Escape.
+fn type_text(text: &str) -> TestResult {
+    for c in text.chars() {
+        let code = match c {
+            '\n' => keys::ENTER,
+            '\x1b' => keys::ESCAPE,
+            c if (' '..='~').contains(&c) => c as u16,
+            c => return Err(alloc::format!("can't type {c:?}")),
+        };
+        crate::input::inject(code);
+        proc::sleep_ticks(2);
+    }
+    settle()
+}
+
+/// Wait up to 60 s for `cond` (programs start slowly without KVM).
+fn wait_long(what: &str, cond: impl Fn() -> bool) -> TestResult {
+    let deadline = proc::ticks() + 60_000;
+    while !cond() {
+        ensure!(proc::ticks() < deadline, "timed out waiting: {what}");
+        proc::sleep_ticks(20);
+    }
+    settle()
+}
+
+/// U5: the terminal (F7) runs bash in the Linux view. In it, nvim writes a
+/// file, make builds from it, and htop starts and quits on `q`; every
+/// result is checked in the files the programs leave. The screen drawn a
+/// row at a time is the one a full redraw gives.
+fn terminal_edits_builds_and_runs_htop() -> TestResult {
+    let htop = vfs::read_file("/linux/usr/bin/htop").is_some();
+    with_scheduler(|| {
+        let r = (|| {
+            start_desktop()?;
+            write_session_file(
+                "Makefile",
+                b"shout.txt: hello.txt\n\ttr a-z A-Z < hello.txt > shout.txt\n",
+            )?;
+            press(keys::LAUNCH + 2)?;
+            type_text("cd /tmp && echo ready > ready.txt\n")?;
+            wait_long("bash ran a command", || session_file("ready.txt").is_some())?;
+            type_text("nvim --clean -n -i NONE hello.txt\n")?;
+            // nvim draws, then waits for keys; give it time to start.
+            proc::sleep_ticks(500);
+            settle()?;
+            type_text("ihello from jako\x1b:wq\n")?;
+            wait_long("nvim wrote hello.txt", || {
+                session_file("hello.txt").is_some()
+            })?;
+            ensure!(
+                session_file("hello.txt").as_deref() == Some(b"hello from jako\n".as_slice()),
+                "hello.txt: {:?}",
+                session_file("hello.txt").map(|b| String::from_utf8_lossy(&b).into_owned())
+            );
+            type_text("make\n")?;
+            wait_long("make built shout.txt", || {
+                session_file("shout.txt").is_some()
+            })?;
+            ensure!(
+                session_file("shout.txt").as_deref() == Some(b"HELLO FROM JAKO\n".as_slice()),
+                "shout.txt: {:?}",
+                session_file("shout.txt").map(|b| String::from_utf8_lossy(&b).into_owned())
+            );
+            if htop {
+                type_text("htop; echo $? > htop.status\n")?;
+                proc::sleep_ticks(1000);
+                settle()?;
+                type_text("q")?;
+                wait_long("htop quit", || session_file("htop.status").is_some())?;
+                ensure!(
+                    session_file("htop.status").as_deref() == Some(b"0\n".as_slice()),
+                    "htop exited with {:?}",
+                    session_file("htop.status").map(|b| String::from_utf8_lossy(&b).into_owned())
+                );
+            } else {
+                print!("(htop skipped: the host has no htop, so the image doesn't) ");
+            }
+            redraw_changes_nothing("the terminal")
         })();
         stop_desktop();
         r

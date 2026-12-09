@@ -310,6 +310,32 @@ pub fn cfg_diff(root: Handle, buf: &mut [u8]) -> Result<usize, Errno> {
     .map(|n| n as usize)
 }
 
+/// The hardware report (M13a); returns the full length. See
+/// `jako_abi::sys::HW_REPORT`.
+pub fn hw_report(buf: &mut [u8]) -> Result<usize, Errno> {
+    call(
+        sys::HW_REPORT,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+    )
+    .map(|n| n as usize)
+}
+
+/// The installer (M13b): `op` 0 lists the disks, 1 installs on `disk`;
+/// returns the full length of the text. See `jako_abi::sys::INSTALL`.
+pub fn install(op: u64, disk: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    call(
+        sys::INSTALL,
+        op,
+        disk,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+    .map(|n| n as usize)
+}
+
 /// Start desktop app `app` in a new window; returns the window number
 /// (U4, compositor only). See `jako_abi::sys::LAUNCH`.
 pub fn launch(display: Handle, app: &str) -> Result<u8, Errno> {
@@ -321,6 +347,34 @@ pub fn launch(display: Handle, app: &str) -> Result<u8, Errno> {
         0,
     )
     .map(|n| n as u8)
+}
+
+/// Start `cmd` (`path args...`) on a new pseudo-terminal of `cols` x
+/// `rows` in the caller's session; returns the pty's master (U5). Reading
+/// it never blocks: `Again` when nothing is waiting, 0 once the program's
+/// side is closed. Pipe `notify` gets `keys::PTY_READY` when there is
+/// something to read.
+pub fn pty_spawn(cmd: &str, cols: u16, rows: u16, notify: Handle) -> Result<Handle, Errno> {
+    call(
+        sys::PTY_SPAWN,
+        cmd.as_ptr() as u64,
+        cmd.len() as u64,
+        u64::from(cols) | u64::from(rows) << 16,
+        u64::from(notify.0),
+    )
+    .map(|h| Handle(h as u32))
+}
+
+/// The pty behind `master` is now `cols` x `rows` (U5).
+pub fn pty_size(master: Handle, cols: u16, rows: u16) -> Result<(), Errno> {
+    call(
+        sys::PTY_SIZE,
+        u64::from(master.0),
+        u64::from(cols) | u64::from(rows) << 16,
+        0,
+        0,
+    )
+    .map(|_| ())
 }
 
 /// The undo status line into `buf`; returns its full length (M8).

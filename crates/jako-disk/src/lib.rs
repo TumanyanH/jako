@@ -27,6 +27,7 @@ pub mod boot;
 pub mod bundle;
 pub mod fat;
 pub mod gpt;
+pub mod install;
 
 /// Bytes in a sector.
 pub const SECTOR: usize = 512;

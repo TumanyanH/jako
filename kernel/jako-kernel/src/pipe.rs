@@ -451,10 +451,36 @@ pub fn restore(snap: &Snapshot) {
     });
 }
 
-/// Bytes buffered in all pipes (tests: is the desktop quiet?).
+/// Bytes waiting in named pipes (tests: is the desktop quiet?): the
+/// desktop's, not Linux programs' anonymous ones, where a program may leave a byte for itself (a
+/// self-pipe) as long as it likes.
 #[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
-pub fn buffered() -> usize {
-    arch::cpu::without_interrupts(|| PIPES.lock().pipes.iter().map(|p| p.buf.len()).sum())
+pub fn buffered_named() -> usize {
+    arch::cpu::without_interrupts(|| {
+        PIPES
+            .lock()
+            .pipes
+            .iter()
+            .filter(|p| !p.anon)
+            .map(|p| p.buf.len())
+            .sum()
+    })
+}
+
+/// The pipes holding bytes: `name (or #id): bytes` (test diagnostics).
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+pub fn debug_buffered() -> String {
+    arch::cpu::without_interrupts(|| {
+        let p = PIPES.lock();
+        let mut out = String::new();
+        for (i, pipe) in p.pipes.iter().enumerate() {
+            if !pipe.buf.is_empty() {
+                let head: Vec<u8> = pipe.buf.iter().take(8).copied().collect();
+                out.push_str(&alloc::format!("{}#{i}: {:?}; ", pipe.name, head));
+            }
+        }
+        out
+    })
 }
 
 /// Empty every pipe (tests: a fresh desktop).

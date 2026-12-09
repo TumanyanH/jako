@@ -42,7 +42,7 @@ use jako_fs::tmpfs::{Limits, Recorder, TmpFs};
 use jako_fs::{Fs, FsError, Ino, MAX_PATH};
 
 /// Path suffix of the initramfs boot module (see `limine.conf`).
-const MODULE: &str = "initramfs.tar";
+pub const MODULE: &str = "initramfs.tar";
 /// Where `/etc`'s defaults live in the OS image.
 pub const DEFAULTS_ETC: &str = "defaults/etc";
 /// Set in `Stat::ino` of document-disk inodes.
@@ -120,6 +120,8 @@ pub enum Node {
     },
     /// A device.
     Dev(Dev),
+    /// A file or directory of the synthetic `/proc` (U5).
+    Proc(crate::procfs::P),
 }
 
 impl Node {
@@ -391,6 +393,7 @@ impl<R: Recorder> Backend for Kernel<'_, R> {
                 }
             }
             Node::Dev(_) => Err(Errno::NotDir),
+            Node::Proc(p) => crate::procfs::lookup(p, name).map(Node::Proc),
         }
     }
 
@@ -408,6 +411,7 @@ impl<R: Recorder> Backend for Kernel<'_, R> {
                 out.push_str(init_fs()?.readlink(i)?);
                 Ok(())
             }
+            Node::Proc(p) => crate::procfs::readlink(p, out),
             _ => Err(Errno::Inval),
         }
     }
@@ -420,6 +424,7 @@ fn kind_in(tmp: &TmpFs, node: Node, rec: &mut impl Recorder) -> Result<FileKind,
         Node::Disk(i) => disk_fs()?.kind(i),
         Node::Ns(..) | Node::Union { .. } => Ok(FileKind::Directory),
         Node::Dev(_) => Ok(FileKind::CharDevice),
+        Node::Proc(p) => Ok(crate::procfs::kind(p)),
     }
 }
 
@@ -483,6 +488,7 @@ fn synth_stat(node: Node) -> Stat {
     let (kind, n) = match node {
         Node::Ns(id, d) => (FileKind::Directory, (u64::from(id.0) << 16) | u64::from(d)),
         Node::Dev(d) => (FileKind::CharDevice, (1 << 40) | d as u64),
+        Node::Proc(p) => (crate::procfs::kind(p), crate::procfs::ino(p)),
         _ => (FileKind::Regular, 0),
     };
     Stat {
@@ -510,7 +516,7 @@ fn stat_in(tmp: &TmpFs, node: Node, rec: &mut impl Recorder) -> Result<Stat, Err
         Node::Init(ino) => init_fs()?.stat(ino),
         Node::Tmp(ino) | Node::Union { upper: ino, .. } => tmp_stat(tmp, ino, rec),
         Node::Disk(ino) => disk_stat(ino),
-        Node::Ns(..) | Node::Dev(_) => Ok(synth_stat(node)),
+        Node::Ns(..) | Node::Dev(_) | Node::Proc(_) => Ok(synth_stat(node)),
     }
 }
 
@@ -559,6 +565,7 @@ pub fn read(node: Node, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         Node::Tmp(ino) => with_tmp(|t| t.read(ino, offset, buf, &mut ())),
         Node::Disk(ino) => crate::docs::read(ino, offset, buf),
         Node::Ns(..) | Node::Union { .. } => Err(Errno::IsDir),
+        Node::Proc(p) => crate::procfs::read(p, offset, buf),
         Node::Dev(Dev::Null) => Ok(0),
         Node::Dev(Dev::Zero) => {
             buf.fill(0);
@@ -617,7 +624,7 @@ pub fn file_bytes(node: Node) -> Result<Bytes, Errno> {
             v.truncate(n);
             Ok(Bytes::Owned(v))
         }),
-        Node::Disk(_) | Node::Dev(_) => Err(Errno::Inval),
+        Node::Disk(_) | Node::Dev(_) | Node::Proc(_) => Err(Errno::Inval),
         Node::Ns(..) | Node::Union { .. } => Err(Errno::IsDir),
     }
 }
@@ -625,7 +632,7 @@ pub fn file_bytes(node: Node) -> Result<Bytes, Errno> {
 /// Write `data` at `offset` of a tmpfs file (or a device).
 pub fn write(node: Node, offset: u64, data: &[u8]) -> Result<usize, Errno> {
     match node {
-        Node::Init(_) | Node::Disk(_) => Err(Errno::ReadOnly),
+        Node::Init(_) | Node::Disk(_) | Node::Proc(_) => Err(Errno::ReadOnly),
         Node::Ns(..) | Node::Union { .. } => Err(Errno::IsDir),
         Node::Tmp(ino) => with_tmp(|t| t.write(ino, offset, data)),
         Node::Dev(_) => Ok(data.len()),
@@ -674,6 +681,17 @@ pub fn readdir(dir: Node, index: u64) -> Result<Option<(u64, String, FileKind)>,
                 Ok(Some((st.ino, name, st.kind)))
             }
             Node::Dev(_) => Err(Errno::NotDir),
+            Node::Proc(p) => {
+                let entries = crate::procfs::list(p)?;
+                let Some((name, node)) = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| entries.into_iter().nth(i))
+                else {
+                    return Ok(None);
+                };
+                let st = synth_stat(Node::Proc(node));
+                Ok(Some((st.ino, name, st.kind)))
+            }
         }
     })
 }

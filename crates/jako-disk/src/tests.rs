@@ -367,3 +367,61 @@ fn a_bundle_is_a_tar_with_the_marker_first() {
     assert_eq!(index(&mut other), Err(Error::Corrupt));
     assert!(!is_bundle(&[0u8; SECTOR]));
 }
+
+#[test]
+fn install_writes_a_bootable_layout() {
+    use crate::install::{self, BiosStage, Files, Ids};
+    let sectors = 600 * 2048;
+    let mut dev = Memory::new(sectors);
+    let code = [0xEBu8; 440];
+    let stage2 = alloc::vec![0x5A; 3 * 512 + 7];
+    let files = Files {
+        bootx64: b"uefi64",
+        bootia32: Some(b"uefi32"),
+        limine_bios_sys: b"stage3",
+        kernel: b"kernel bytes",
+        initramfs: b"initramfs bytes",
+        cmdline: "jako.desktop",
+        bios: Some(BiosStage {
+            boot_code: &code,
+            stage2: &stage2,
+        }),
+    };
+    let mut steps = Vec::new();
+    let data = install::write(&mut dev, &files, Ids::FIXED, 0, &mut |s| {
+        steps.push(String::from(s))
+    })
+    .unwrap();
+    assert!(steps.len() >= 5);
+    let parts = gpt::read(&mut dev).unwrap();
+    assert_eq!(parts.len(), 3);
+    let esp = gpt::find(&parts, gpt::ESP).unwrap().clone();
+    assert_eq!(esp.first, install::ESP_START);
+    assert_eq!(gpt::find(&parts, gpt::JAKOFS).unwrap(), &data);
+    // The data partition takes the rest, in whole MiB.
+    assert_eq!((data.last + 1 - data.first) % 2048, 0);
+    assert!(data.last <= gpt::last_usable(sectors));
+    // The boot code and stage 2 are where bios-install puts them; the
+    // protective MBR's partition entry and signature are kept.
+    let mut mbr = alloc::vec![0u8; 512];
+    dev.read(0, &mut mbr).unwrap();
+    assert_eq!(&mbr[..440], &code[..]);
+    assert_eq!(mbr[450], 0xEE);
+    assert_eq!(&mbr[510..], &[0x55, 0xAA]);
+    let mut s2 = alloc::vec![0u8; 4 * 512];
+    dev.read(gpt::FIRST_USABLE, &mut s2).unwrap();
+    assert_eq!(&s2[..stage2.len()], &stage2[..]);
+    let mut p = Part::new(&mut dev, esp.first, esp.sectors()).unwrap();
+    let mut fs = fat::Fat::mount(&mut p).unwrap();
+    assert_eq!(fs.read_file("/EFI/BOOT/BOOTIA32.EFI").unwrap(), b"uefi32");
+    assert_eq!(
+        fs.read_file(&boot::kernel_path(1)).unwrap(),
+        b"kernel bytes"
+    );
+    let conf = fs.read_file(boot::CONF).unwrap();
+    let conf = String::from_utf8(conf).unwrap();
+    assert!(conf.contains("cmdline: gen=1 jako.desktop"), "{conf}");
+    // Too small a disk is refused.
+    let mut small = Memory::new(100 * 2048);
+    assert!(install::write(&mut small, &files, Ids::FIXED, 0, &mut |_| {}).is_err());
+}

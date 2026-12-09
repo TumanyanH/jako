@@ -161,6 +161,12 @@ pub struct Process {
     /// The thread group (M9c): the pid of its first thread. A process's
     /// threads are records with the same `tgid`; `pid` is the thread id.
     pub tgid: u64,
+    /// In a kernel wait that re-checks once per tick ([`poll_wait`]):
+    /// waiting for an event, not working, though it wakes every tick.
+    /// Cleared on the way back to user mode.
+    pub polling: bool,
+    /// Timer ticks (ms) it was running on a CPU (`/proc`, U5).
+    pub cpu_ticks: u64,
 }
 
 /// The session kernel-started programs join ([`set_default_session`]).
@@ -495,6 +501,27 @@ pub fn spawn_elf_with(
     class: Class,
     display: bool,
 ) -> Result<ThreadId, SpawnError> {
+    spawn_elf_full(image, args, class, display, None)
+}
+
+/// [`spawn_elf`] on pty `term` (U5): the process's console handle is the
+/// pty's slave end, readable and writable, and it leads the pty's session.
+pub fn spawn_elf_on(
+    image: &[u8],
+    args: &str,
+    class: Class,
+    term: u32,
+) -> Result<ThreadId, SpawnError> {
+    spawn_elf_full(image, args, class, false, Some(term))
+}
+
+fn spawn_elf_full(
+    image: &[u8],
+    args: &str,
+    class: Class,
+    display: bool,
+    term: Option<u32>,
+) -> Result<ThreadId, SpawnError> {
     let elf = elf::parse(image, USER_END).map_err(SpawnError::Elf)?;
     if elf.brand != elf::Brand::Jako {
         return Err(SpawnError::Elf(ElfError::NotSupported));
@@ -538,6 +565,7 @@ pub fn spawn_elf_with(
         None,
         display,
         None,
+        term,
     )
 }
 
@@ -583,6 +611,7 @@ pub fn start_linux(
     args: String,
     class: Class,
     linux: Box<crate::linux::Task>,
+    term: Option<u32>,
 ) -> Result<ThreadId, SpawnError> {
     start_with(
         space,
@@ -594,6 +623,7 @@ pub fn start_linux(
         None,
         false,
         Some(linux),
+        term,
     )
 }
 
@@ -627,7 +657,7 @@ fn start(
     class: Class,
     pin: Option<usize>,
 ) -> Result<ThreadId, SpawnError> {
-    start_with(space, entry, rsp, regs, args, class, pin, false, None)
+    start_with(space, entry, rsp, regs, args, class, pin, false, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,10 +671,19 @@ fn start_with(
     pin: Option<usize>,
     display: bool,
     linux: Option<Box<crate::linux::Task>>,
+    term: Option<u32>,
 ) -> Result<ThreadId, SpawnError> {
     let mut table = HandleTable::new(MAX_HANDLES);
+    // On a pty (U5) the console is its slave end.
+    let (console_object, console_rights) = match term {
+        Some(id) => (
+            KernelObject::Pty { id, master: false },
+            Rights::READ.with(Rights::WRITE),
+        ),
+        None => (KernelObject::Console, Rights::WRITE),
+    };
     let console = table
-        .insert(KernelObject::Console, Rights::WRITE)
+        .insert(console_object, console_rights)
         .map_err(|_| SpawnError::Handles)?;
     // The root names the session's namespace (M10): read-write, because
     // writes are decided by what a path reaches (the image is read-only,
@@ -701,9 +740,27 @@ fn start_with(
         ppid: 0,
         capture: 0,
         tgid: pid,
+        polling: false,
+        cpu_ticks: 0,
     };
+    if let Some(id) = term {
+        // Before it runs: the pty's session and foreground group are its.
+        crate::linux::bind_pty(id, pid);
+    }
     admit(thread, process);
     Ok(thread)
+}
+
+/// Whether a live process holds `object` in its native handle table (U5:
+/// a terminal app's end of a pty).
+pub fn any_handle(object: &KernelObject) -> bool {
+    let mut found = false;
+    for_each_process(|p| {
+        if !found && p.exit.is_none() {
+            found = p.handles.iter().any(|(_, c)| c.object == *object);
+        }
+    });
+    found
 }
 
 fn app_of(args: &str) -> u64 {
@@ -758,6 +815,8 @@ pub fn fork_current(
         ppid,
         capture,
         tgid: pid,
+        polling: false,
+        cpu_ticks: 0,
     };
     admit(thread, process);
     Ok(pid)
@@ -806,6 +865,8 @@ pub fn spawn_thread(regs: &UserRegs, task: Box<crate::linux::Task>) -> Result<u6
         ppid,
         capture,
         tgid,
+        polling: false,
+        cpu_ticks: 0,
     };
     admit(thread, process);
     Ok(pid)
@@ -1129,6 +1190,14 @@ pub fn with_process<R>(id: ThreadId, f: impl FnOnce(&Process) -> R) -> Option<R>
         .and_then(|st| st.procs.get(&id).map(f))
 }
 
+/// One tick of a kernel wait that re-checks its condition every tick (the
+/// Linux layer's pty, poll and wait loops, ADR-0046): the thread counts
+/// as waiting, not busy ([`user_busy`]), until it returns to user mode.
+pub fn poll_wait() {
+    with_current(|p| p.polling = true);
+    sleep_ticks(1);
+}
+
 /// Block the calling thread for `n` timer ticks (CPU 0's ticks).
 pub fn sleep_ticks(n: u64) {
     arch::cpu::without_interrupts(|| {
@@ -1337,6 +1406,8 @@ pub fn exit_current_then(reason: ExitReason, after: &dyn Fn()) -> ! {
         st.sched.remove(me);
     });
     after();
+    // A terminal app whose program this was learns it is gone (U5).
+    crate::linux::pty_hangups();
     let d = with_state(|st| st.dispatch(cpu, false));
     match d {
         Some(d) => {
@@ -1375,6 +1446,22 @@ fn on_tick() {
                     i += 1;
                 }
             }
+        }
+        let busy = match st.procs.get_mut(&me) {
+            Some(p) => {
+                p.cpu_ticks += 1;
+                true
+            }
+            None => false,
+        };
+        crate::procfs::account(cpu, busy);
+        if cpu == 0 && st.ticks.is_multiple_of(crate::procfs::LOAD_EVERY) {
+            let running = st
+                .procs
+                .iter()
+                .filter(|(t, p)| p.exit.is_none() && !p.polling && st.sched.locate(**t).is_some())
+                .count();
+            crate::procfs::sample_load(running as u64);
         }
         let kick = if woke { st.idle_cpu(cpu) } else { None };
         (st.resched(cpu, me, true), kick)
@@ -1444,8 +1531,13 @@ fn on_syscall(frame: &mut SyscallFrame<'_>) {
 }
 
 /// Return-to-user hook: deliver a Linux thread's pending signals (M9c).
+/// The thread is no longer in a kernel wait.
 fn on_user_return(frame: &mut SyscallFrame<'_>) {
-    if with_current(|p| p.linux.is_some()) == Some(true) {
+    let linux = with_current(|p| {
+        p.polling = false;
+        p.linux.is_some()
+    });
+    if linux == Some(true) {
         crate::linux::on_user_return(frame);
     }
 }
@@ -1687,6 +1779,8 @@ pub fn restore_process(image: Image, regs: &UserRegs) -> Result<ThreadId, SpawnE
         ppid: image.ppid,
         capture: image.capture,
         tgid: image.tgid,
+        polling: false,
+        cpu_ticks: 0,
     };
     admit(thread, process);
     Ok(thread)
@@ -1701,10 +1795,81 @@ pub fn user_busy() -> bool {
                 || st
                     .procs
                     .iter()
-                    .any(|(&t, p)| p.exit.is_none() && st.sched.locate(t).is_some())
+                    .any(|(&t, p)| p.exit.is_none() && !p.polling && st.sched.locate(t).is_some())
         })
         .unwrap_or(false)
     })
+}
+
+/// What [`user_busy`] sees: the busy processes' pids and arguments.
+#[cfg_attr(not(feature = "test-boot"), allow(dead_code))]
+pub fn busy_list() -> String {
+    let mut out = String::new();
+    arch::cpu::without_interrupts(|| {
+        with_state(|st| {
+            for (&t, p) in &st.procs {
+                if p.exit.is_none() && !p.polling && st.sched.locate(t).is_some() {
+                    out.push_str(&alloc::format!("{} `{}`; ", p.pid, p.args));
+                }
+            }
+        });
+    });
+    out
+}
+
+/// One live thread as `/proc` shows it (U5).
+pub struct ProcInfo {
+    /// Thread id.
+    pub pid: u64,
+    /// Thread group (the process's pid).
+    pub tgid: u64,
+    /// Parent pid.
+    pub ppid: u64,
+    /// `path arg...`.
+    pub args: String,
+    /// `R` running or runnable, `S` sleeping.
+    pub state: u8,
+    /// The CPU it runs or last ran on.
+    pub cpu: usize,
+    /// Ticks (ms) on a CPU.
+    pub cpu_ticks: u64,
+    /// Tick it first ran.
+    pub start_tick: u64,
+    /// The Linux group state, for a Linux process.
+    pub linux: Option<alloc::sync::Arc<arch::sync::IrqSpinLock<crate::linux::Linux>>>,
+}
+
+/// Every live thread, by thread id; `tgid` selects one process's threads
+/// (`None`: all).
+pub fn snapshot(tgid: Option<u64>) -> Vec<ProcInfo> {
+    let mut out = Vec::new();
+    arch::cpu::without_interrupts(|| {
+        with_state(|st| {
+            for (&t, p) in &st.procs {
+                if p.exit.is_some() || tgid.is_some_and(|g| g != p.tgid) {
+                    continue;
+                }
+                let at = st.sched.locate(t);
+                out.push(ProcInfo {
+                    pid: p.pid,
+                    tgid: p.tgid,
+                    ppid: p.ppid,
+                    args: p.args.clone(),
+                    state: if at.is_some() && !p.polling {
+                        b'R'
+                    } else {
+                        b'S'
+                    },
+                    cpu: at.map_or(0, |(c, _)| c),
+                    cpu_ticks: p.cpu_ticks,
+                    start_tick: p.first_dispatch_tick.unwrap_or(0),
+                    linux: p.linux.as_ref().map(|l| l.group.clone()),
+                });
+            }
+        });
+    });
+    out.sort_by_key(|i| i.pid);
+    out
 }
 
 /// The pid of thread `t`'s process.

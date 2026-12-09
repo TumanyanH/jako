@@ -46,6 +46,9 @@ pub enum Msg {
     Ui { win: u8, tree: Vec<u8> },
     /// The desktop settings changed: read `desktop.conf` again (U4).
     Settings { win: u8 },
+    /// The window's content as a cell grid: one update of
+    /// `jako_vt::wire` (U5, the terminal).
+    Grid { win: u8, update: Vec<u8> },
 }
 
 /// One record from the `wm` pipe.
@@ -75,6 +78,7 @@ impl Msg {
             Msg::Bye { win } => (3, *win, &[][..]),
             Msg::Ui { win, tree } => (4, *win, tree.as_slice()),
             Msg::Settings { win } => (5, *win, &[][..]),
+            Msg::Grid { win, update } => (6, *win, update.as_slice()),
         };
         let payload = payload.get(..payload.len().min(MAX_PAYLOAD)).unwrap_or(&[]);
         let mut out = Vec::with_capacity(MSG_HEADER + payload.len());
@@ -125,6 +129,14 @@ pub fn parse(buf: &mut Vec<u8>) -> Vec<Record> {
                     out.push(Record::Msg(Msg::Ui {
                         win,
                         tree: payload.to_vec(),
+                    }));
+                    at += MSG_HEADER + len;
+                    continue;
+                }
+                if kind == 6 {
+                    out.push(Record::Msg(Msg::Grid {
+                        win,
+                        update: payload.to_vec(),
                     }));
                     at += MSG_HEADER + len;
                     continue;
@@ -327,6 +339,30 @@ impl Client {
         )
     }
 
+    /// Send one cell-grid update as the window's content (U5).
+    pub fn show_grid(&self, update: Vec<u8>) -> Result<(), Errno> {
+        send(
+            self.wm,
+            &Msg::Grid {
+                win: self.win,
+                update,
+            }
+            .encode(),
+        )
+    }
+
+    /// Retitle the window.
+    pub fn retitle(&self, title: &str) -> Result<(), Errno> {
+        send(
+            self.wm,
+            &Msg::Hello {
+                win: self.win,
+                title: String::from(title),
+            }
+            .encode(),
+        )
+    }
+
     /// Tell the compositor the desktop settings changed (U4).
     pub fn settings_changed(&self) -> Result<(), Errno> {
         send(self.wm, &Msg::Settings { win: self.win }.encode())
@@ -335,6 +371,31 @@ impl Client {
     /// Close the window.
     pub fn bye(&self) -> Result<(), Errno> {
         send(self.wm, &Msg::Bye { win: self.win }.encode())
+    }
+
+    /// The key pipe, for the kernel to post notices to (U5).
+    pub fn key_handle(&self) -> Handle {
+        self.keys
+    }
+
+    /// Whether a key is waiting.
+    pub fn key_waiting(&self) -> Result<bool, Errno> {
+        Ok(self.pending.len() >= 2 || sys::fstat(self.keys)?.size > 0)
+    }
+
+    /// The next key if one is waiting (never blocks, U5).
+    pub fn try_key(&mut self) -> Result<Option<u16>, Errno> {
+        if self.pending.len() < 2 && sys::fstat(self.keys)?.size > 0 {
+            let mut buf = [0u8; 256];
+            let n = sys::read(self.keys, &mut buf)?;
+            self.pending.extend_from_slice(buf.get(..n).unwrap_or(&[]));
+        }
+        if self.pending.len() < 2 {
+            return Ok(None);
+        }
+        let code = u16::from_le_bytes([self.pending[0], self.pending[1]]);
+        self.pending.drain(..2);
+        Ok(Some(code))
     }
 
     /// The next key (blocks).

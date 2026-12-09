@@ -22,6 +22,7 @@ members = [
     "crates/jako-ui",
     "crates/jako-settings",
     "crates/jako-disk",
+    "crates/jako-vt",
     "tools/jako-trace-harness",
     "user/jako-rt",
     "user/jako-wasmrt",
@@ -58,6 +59,7 @@ default-members = [
     "crates/jako-ui",
     "crates/jako-settings",
     "crates/jako-disk",
+    "crates/jako-vt",
     "xtask",
 ]
 

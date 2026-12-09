@@ -256,6 +256,7 @@ dependencies = [
  "jako-settings",
  "jako-theme",
  "jako-ui",
+ "jako-vt",
 ]
 
 [[package]]
@@ -367,6 +368,10 @@ version = "0.0.0"
 dependencies = [
  "jako-theme",
 ]
+
+[[package]]
+name = "jako-vt"
+version = "0.0.0"
 
 [[package]]
 name = "jako-wasm"

@@ -144,7 +144,7 @@ fn wait_while_stopped() {
         if !stopped || killed {
             return;
         }
-        proc::sleep_ticks(1);
+        proc::poll_wait();
     }
 }
 
@@ -521,7 +521,7 @@ pub fn tgkill(tgid: u64, tid: u64, sig: u64) -> R {
 /// `pause`.
 pub fn pause() -> R {
     while !signal_pending() {
-        proc::sleep_ticks(1);
+        proc::poll_wait();
     }
     Err(EINTR)
 }
@@ -538,7 +538,7 @@ pub fn sigsuspend(mask: u64, size: u64) -> R {
         t.sigmask = m & !UNBLOCKABLE;
     })?;
     while !signal_pending() {
-        proc::sleep_ticks(1);
+        proc::poll_wait();
     }
     Err(EINTR)
 }
@@ -564,7 +564,7 @@ pub fn sleep_interruptible(ns: u64) -> Result<(), u64> {
         if signal_pending() {
             return Err(end - now);
         }
-        proc::sleep_ticks(1);
+        proc::poll_wait();
     }
 }
 
@@ -830,7 +830,7 @@ fn futex_wait(addr: u64, val: u32, bitset: u32, deadline: Option<u64>) -> R {
         }
         match deadline {
             Some(d) if arch::timer::now_ns() >= d => break Err(ETIMEDOUT),
-            Some(_) => proc::sleep_ticks(1),
+            Some(_) => proc::poll_wait(),
             None => proc::block_current(),
         }
     };

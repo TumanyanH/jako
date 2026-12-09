@@ -109,7 +109,7 @@ fn tick(deadline: Option<u64>) -> Result<bool, i32> {
     if sig::signal_pending() {
         return Err(EINTR);
     }
-    proc::sleep_ticks(1);
+    proc::poll_wait();
     Ok(false)
 }
 

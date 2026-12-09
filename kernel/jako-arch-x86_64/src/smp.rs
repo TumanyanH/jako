@@ -355,3 +355,8 @@ pub fn probe_on_others(addr: u64) -> [Option<Result<u8, ()>>; MAX_CPUS] {
         }
     })
 }
+
+/// Whether the local APICs run in x2APIC mode (M13a).
+pub fn x2apic() -> bool {
+    crate::apic::x2apic()
+}

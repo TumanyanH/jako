@@ -7,9 +7,9 @@
 use limine::BaseRevision;
 use limine::firmware_type::FirmwareType;
 use limine::request::{
-    BootloaderInfoRequest, ExecutableCmdlineRequest, FirmwareTypeRequest, HhdmRequest,
-    MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker,
-    RsdpRequest, StackSizeRequest,
+    BootloaderInfoRequest, ExecutableCmdlineRequest, ExecutableFileRequest, FirmwareTypeRequest,
+    HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
+    RequestsStartMarker, RsdpRequest, StackSizeRequest,
 };
 
 /// Kernel stack size requested from Limine. Debug builds need more than the
@@ -48,6 +48,11 @@ static MEMORY_MAP: MemoryMapRequest = MemoryMapRequest::new();
 #[unsafe(link_section = ".requests")]
 static MODULES: ModuleRequest = ModuleRequest::new();
 
+/// The kernel's own file (M13b: the installer copies it).
+#[used]
+#[unsafe(link_section = ".requests")]
+static EXECUTABLE: ExecutableFileRequest = ExecutableFileRequest::new();
+
 /// The kernel command line (`cmdline:` in `limine.conf`).
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -57,7 +62,7 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 /// `goto_address`.
 #[used]
 #[unsafe(link_section = ".requests")]
-static MP: MpRequest = MpRequest::new();
+static MP: MpRequest = MpRequest::new().with_flags(limine::mp::RequestFlags::X2APIC);
 
 /// The ACPI root pointer (U2: the MADT for the I/O APIC).
 #[used]
@@ -181,6 +186,15 @@ pub struct BootModule {
     pub path: &'static str,
     /// The file contents.
     pub data: &'static [u8],
+}
+
+/// The kernel's ELF file as the boot loader read it.
+pub fn kernel_file() -> Option<&'static [u8]> {
+    let file = EXECUTABLE.get_response()?.file();
+    let len = usize::try_from(file.size()).ok()?;
+    // SAFETY: as for modules (see `module`): Limine loaded the file at
+    // `addr` with `size` bytes, in memory nothing hands out or writes.
+    Some(unsafe { core::slice::from_raw_parts(file.addr().cast_const(), len) })
 }
 
 /// Find a boot module whose path ends with `suffix`.

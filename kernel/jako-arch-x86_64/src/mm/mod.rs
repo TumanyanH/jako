@@ -178,6 +178,14 @@ pub fn free_frames(phys: u64, count: u64) -> Result<(), jako_mm::FrameError> {
     }
 }
 
+/// Number of frames the allocator manages.
+pub fn total_frame_count() -> u64 {
+    FRAMES
+        .lock()
+        .as_ref()
+        .map_or(0, BuddyFrameAllocator::total_frames)
+}
+
 /// Number of free frames right now.
 pub fn free_frame_count() -> u64 {
     FRAMES

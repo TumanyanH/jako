@@ -44,6 +44,7 @@ use jako_rt::{println, sys};
 use jako_theme::draw::{Canvas, Font, Rect};
 use jako_theme::image::Image;
 use jako_theme::{Color, Size, THEME_FILE, THEMES_PATH, Theme};
+use jako_vt::wire::Screen;
 
 jako_rt::entry!(main);
 
@@ -158,6 +159,10 @@ struct Win {
     rows: Vec<String>,
     /// The widget tree, for a toolkit window (U3).
     ui: Option<jako_ui::Node>,
+    /// The cell grid, for a terminal window (U5).
+    grid: Option<Screen>,
+    /// The size in cells last told to a terminal window's client.
+    told: (u16, u16),
     /// Moved or resized by the user: no longer tiled.
     placed: bool,
     /// Its workspace (1..=4).
@@ -365,6 +370,109 @@ impl Win {
         self.rows = new;
     }
 
+    /// The size in cells a terminal window has room for.
+    fn cells(&self, st: &Style) -> (u16, u16) {
+        let a = self.ui_area(st);
+        let cols = (a.w / st.mono.cell().max(1)).clamp(1, 1024);
+        let rows = (a.h / st.mono.line_height().max(1)).clamp(1, 1024);
+        (cols as u16, rows as u16)
+    }
+
+    /// Tell a terminal window's client its size in cells, if it changed.
+    fn tell_size(&mut self, st: &Style) {
+        if self.grid.is_none() {
+            return;
+        }
+        let size = self.cells(st);
+        if size == self.told {
+            return;
+        }
+        self.told = size;
+        if let Some(k) = self.keys {
+            let mut msg = [0u8; 6];
+            for (slot, code) in msg.chunks_mut(2).zip([keys::RESIZE, size.0, size.1]) {
+                slot.copy_from_slice(&code.to_le_bytes());
+            }
+            let _ = send(k, &msg);
+        }
+    }
+
+    /// The rectangle of grid row `y`, in window coordinates.
+    fn grid_row_rect(&self, st: &Style, y: u16) -> Rect {
+        let a = self.ui_area(st);
+        let lh = st.mono.line_height();
+        Rect::new(a.x, a.y + u32::from(y) * lh, a.w, lh)
+    }
+
+    /// Paint row `y` of the cell grid.
+    fn paint_grid_row(&mut self, st: &Style, y: u16) {
+        let Some(g) = self.grid.as_ref() else { return };
+        let area = self.ui_area(st);
+        let r = self.grid_row_rect(st, y);
+        if r.y + r.h > area.y + area.h {
+            return;
+        }
+        let cw = st.mono.cell();
+        let mut cv = self.surf.canvas();
+        cv.fill(r, st.c(Color::Surface));
+        let cursor = g.cursor.filter(|c| c.1 == y).map(|c| c.0);
+        let mut x = 0u16;
+        while x < g.cols {
+            let first = g.cell(x, y);
+            let at_cursor = cursor == Some(x);
+            let (fg, bg) = cell_colors(st, &first, at_cursor);
+            let mut text = String::new();
+            let mut n = 0u16;
+            // A run of cells that look the same; the cursor is its own run.
+            while x + n < g.cols {
+                let c = g.cell(x + n, y);
+                let same = (c.fg, c.bg, c.attrs) == (first.fg, first.bg, first.attrs)
+                    && (cursor == Some(x + n)) == at_cursor;
+                if !same {
+                    break;
+                }
+                text.push(c.ch);
+                n += 1;
+            }
+            let px = area.x + u32::from(x) * cw;
+            if px >= area.x + area.w {
+                break;
+            }
+            let run = Rect::new(px, r.y, u32::from(n) * cw, r.h);
+            if bg != st.c(Color::Surface) {
+                cv.fill(run, bg);
+            }
+            st.mono.draw_grid(&mut cv, px, r.y, &text, fg, area);
+            if first.attrs & jako_vt::attr::UNDERLINE != 0 {
+                cv.fill(Rect::new(px, r.y + r.h.saturating_sub(2), run.w, 1), fg);
+            }
+            if first.attrs & jako_vt::attr::STRIKE != 0 {
+                cv.fill(Rect::new(px, r.y + r.h / 2, run.w, 1), fg);
+            }
+            x += n.max(1);
+        }
+    }
+
+    /// Paint and present grid rows `rows` (U5).
+    fn draw_grid_rows(&mut self, st: &Style, rows: &[u16], disp: Handle) {
+        for &y in rows {
+            self.paint_grid_row(st, y);
+        }
+        if let (Some(&first), Some(&last)) = (rows.first(), rows.last()) {
+            let a = self.grid_row_rect(st, first);
+            let b = self.grid_row_rect(st, last);
+            let r = Rect::new(a.x, a.y, a.w, (b.y + b.h).saturating_sub(a.y));
+            let body = self.body(st);
+            let r = Rect::new(
+                r.x,
+                r.y,
+                r.w,
+                r.h.min((body.y + body.h).saturating_sub(r.y)),
+            );
+            self.surf.present(disp, r, self.at.x, self.at.y);
+        }
+    }
+
     /// Draw everything into a fresh surface and put it on screen.
     fn draw_full(&mut self, st: &Style, focused: bool, disp: Handle) {
         self.paint_full(st, focused);
@@ -383,7 +491,13 @@ impl Win {
         let body = self.body(st);
         self.surf.fill(body, st.c(Color::Surface));
         self.paint_title(st, focused);
-        if self.ui.is_some() {
+        if let Some(rows) = self.grid.as_ref().map(|g| g.rows) {
+            for y in 0..rows {
+                self.paint_grid_row(st, y);
+            }
+            self.paint_grip(st);
+            self.tell_size(st);
+        } else if self.ui.is_some() {
             self.paint_ui(st);
         } else {
             let new = self.visible(st);
@@ -462,6 +576,56 @@ fn settings() -> (String, bool) {
         String::from(jako_theme::DEFAULT_THEME)
     };
     (theme, get("clock") != "hidden")
+}
+
+/// The 16 base colours of a terminal (Tango), then the xterm cube and
+/// greys for 16..=255 (U5).
+const TERM_BASE: [u32; 16] = [
+    0x000000, 0xCC0000, 0x4E9A06, 0xC4A000, 0x3465A4, 0x75507B, 0x06989A, 0xD3D7CF, 0x555753,
+    0xEF2929, 0x8AE234, 0xFCE94F, 0x729FCF, 0xAD7FA8, 0x34E2E2, 0xEEEEEC,
+];
+
+fn xterm_color(n: u8) -> u32 {
+    match n {
+        0..=15 => TERM_BASE.get(usize::from(n)).copied().unwrap_or(0),
+        16..=231 => {
+            let i = u32::from(n - 16);
+            let level = |v: u32| if v == 0 { 0 } else { 55 + 40 * v };
+            (level(i / 36) << 16) | (level(i / 6 % 6) << 8) | level(i % 6)
+        }
+        _ => {
+            let g = 8 + 10 * u32::from(n - 232);
+            (g << 16) | (g << 8) | g
+        }
+    }
+}
+
+/// A cell's foreground and background on screen: the theme's text and
+/// surface for the defaults, attributes applied, and the block cursor
+/// drawn reversed.
+fn cell_colors(st: &Style, c: &jako_vt::Cell, cursor: bool) -> (u32, u32) {
+    use jako_vt::{Color as T, attr};
+    let bold = c.attrs & attr::BOLD != 0;
+    let mut fg = match c.fg {
+        T::Default => st.c(Color::Text),
+        T::Indexed(n) => xterm_color(if bold && n < 8 { n + 8 } else { n }),
+        T::Rgb(r, g, b) => u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+    };
+    let mut bg = match c.bg {
+        T::Default => st.c(Color::Surface),
+        T::Indexed(n) => xterm_color(n),
+        T::Rgb(r, g, b) => u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b),
+    };
+    if c.attrs & attr::DIM != 0 {
+        fg = jako_theme::draw::blend(bg, fg, 150);
+    }
+    if (c.attrs & attr::REVERSE != 0) != cursor {
+        core::mem::swap(&mut fg, &mut bg);
+    }
+    if c.attrs & attr::HIDDEN != 0 {
+        fg = bg;
+    }
+    (fg, bg)
 }
 
 /// The generated fallback of `cursor/default`: an arrow, white with a
@@ -916,6 +1080,13 @@ impl Wm {
         }
     }
 
+    /// Whether the focused window shows a cell grid (a terminal, U5).
+    fn focused_is_terminal(&self) -> bool {
+        self.focus
+            .and_then(|f| self.wins.iter().find(|w| w.id == f))
+            .is_some_and(|w| w.grid.is_some())
+    }
+
     fn index_of(&self, win: u8) -> Option<usize> {
         self.wins.iter().position(|w| w.id == win)
     }
@@ -956,7 +1127,11 @@ impl Wm {
                 self.focus = top;
                 self.draw_all();
             }
-            keys::TAB => {
+            // Tab moves the focus, except in a terminal, which takes it;
+            // Alt+Tab moves it everywhere (U5).
+            k if keys::split(k).0 == keys::TAB
+                && (k & keys::ALT != 0 || !self.focused_is_terminal()) =>
+            {
                 let old = self.focus;
                 let ws = self.ws;
                 let mine: Vec<u8> = self
@@ -1051,6 +1226,8 @@ impl Wm {
                                 },
                                 rows: Vec::new(),
                                 ui: None,
+                                grid: None,
+                                told: (0, 0),
                                 placed: false,
                                 ws: self.ws,
                             },
@@ -1095,6 +1272,30 @@ impl Wm {
                         } else {
                             w.draw_rows(st, disp);
                         }
+                        self.dirty = true;
+                    }
+                }
+                self.restack_above(win);
+            }
+            Msg::Grid { win, update } => {
+                let disp = self.disp;
+                let st = &self.style;
+                let ws = self.ws;
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id == win) {
+                    let first = w.grid.is_none();
+                    let rows = w
+                        .grid
+                        .get_or_insert_with(|| Screen::new(1, 1))
+                        .apply(&update);
+                    if first {
+                        // Its size in cells, now that it is a terminal.
+                        w.tell_size(st);
+                    }
+                    if w.ws == ws
+                        && w.surf.w != 0
+                        && let Some(rows) = rows
+                    {
+                        w.draw_grid_rows(st, &rows, disp);
                         self.dirty = true;
                     }
                 }

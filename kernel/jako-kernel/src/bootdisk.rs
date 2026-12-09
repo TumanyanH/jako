@@ -121,6 +121,11 @@ pub fn attach(disk: usize, layout: &Layout) -> Result<String, Error> {
     ))
 }
 
+/// The boot disk, if one is attached.
+pub fn disk() -> Option<usize> {
+    BOOT.lock().as_ref().map(|b| b.disk)
+}
+
 /// Whether a boot disk is attached.
 pub fn attached() -> bool {
     BOOT.lock().is_some()

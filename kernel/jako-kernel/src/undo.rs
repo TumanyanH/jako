@@ -459,6 +459,7 @@ fn node_word(n: Node) -> u64 {
         Node::Ns(id, d) => (3 << 62) ^ (u64::from(id.0) << 16) ^ u64::from(d),
         Node::Union { upper, lower } => (3 << 62) ^ (1 << 61) ^ upper.0 ^ lower.0.rotate_left(32),
         Node::Dev(d) => (3 << 62) ^ (1 << 60) ^ d as u64,
+        Node::Proc(p) => (3 << 62) ^ crate::procfs::ino(p),
     }
 }
 

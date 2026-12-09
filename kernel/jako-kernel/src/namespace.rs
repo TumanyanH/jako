@@ -12,8 +12,8 @@
 //! - **Linux**: a classic tree projected onto the same objects (the table
 //!   in ARCHITECTURE §15.3). `/etc` is the overlay of the image's
 //!   `defaults/etc` under `/cfg/system/etc`, `/tmp` is the session's
-//!   scratch `tmp`, `/dev` holds devices, `/proc` and `/sys` are empty
-//!   until M9b.
+//!   scratch `tmp`, `/dev` holds devices, `/proc` is the synthetic one
+//!   of [`crate::procfs`] (U5), `/sys` is empty.
 //!
 //! Namespaces are immutable once built and are shared: a process's
 //! handles name its namespace by id, and a child that inherits the
@@ -279,8 +279,7 @@ fn build(session: u32, view: View) -> Result<Namespace, Errno> {
             for (name, d) in Dev::ALL {
                 b.put(dev, name, Node::Dev(d));
             }
-            let proc_dir = b.dir();
-            b.put(root, "proc", proc_dir);
+            b.put(root, "proc", Node::Proc(crate::procfs::P::ROOT));
             let sys = b.dir();
             b.put(root, "sys", sys);
         }

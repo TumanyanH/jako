@@ -127,15 +127,42 @@ impl Shell {
                 Ok(t) => self.say(t.trim_end()),
                 Err(e) => self.say(&alloc::format!("cfg: {e:?}")),
             },
+            "install" => {
+                let a: Vec<&str> = arg.split_whitespace().collect();
+                let text = match a.as_slice() {
+                    [] => installer(0, 0).map(|t| {
+                        t + "install N yes: erase disk N and install Jako on it"
+                    }),
+                    [n, "yes"] => match n.parse::<u64>() {
+                        Ok(n) => installer(1, n),
+                        Err(_) => Ok(String::from("install N yes")),
+                    },
+                    _ => Ok(String::from(
+                        "install: list disks; install N yes: erase disk N and install",
+                    )),
+                };
+                match text {
+                    Ok(t) => self.say(t.trim_end()),
+                    Err(e) => self.say(&alloc::format!("install: {e:?}")),
+                }
+            }
             "clear" => self.lines.clear(),
             "exit" => return false,
             "help" => self.say(
-                "echo TEXT | note TEXT | ls [PATH] | cd PATH | pwd | cat PATH | cfg diff | clear | exit",
+                "echo TEXT | note TEXT | ls [PATH] | cd PATH | pwd | cat PATH | cfg diff | install | clear | exit",
             ),
             other => self.say(&alloc::format!("{other}: no such command")),
         }
         true
     }
+}
+
+/// The installer's text (`sys::install`).
+fn installer(op: u64, disk: u64) -> Result<String, Errno> {
+    let mut buf = alloc::vec![0u8; 4096];
+    let n = sys::install(op, disk, &mut buf)?.min(buf.len());
+    buf.truncate(n);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn append_note(text: &str) -> Result<(), Errno> {

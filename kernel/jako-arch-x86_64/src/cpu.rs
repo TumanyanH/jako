@@ -135,6 +135,27 @@ pub(crate) unsafe fn write_msr(msr: Msr, value: u64) {
     }
 }
 
+/// Read x2APIC register MSR `0x800 + reg` (M13a).
+pub(crate) fn read_x2apic(reg: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: only called in x2APIC mode (`IA32_APIC_BASE.EXTD` set), where
+    // the MSRs 0x800-0x8FF are the APIC's registers; the APIC code reads
+    // only registers that exist.
+    unsafe {
+        asm!("rdmsr", in("ecx") 0x800 + reg, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags))
+    }
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Write x2APIC register MSR `0x800 + reg` (M13a).
+pub(crate) fn write_x2apic(reg: u32, value: u64) {
+    // SAFETY: as in `read_x2apic`; APIC register writes (EOI, TPR, the
+    // timer, ICR) change interrupt delivery only.
+    unsafe {
+        asm!("wrmsr", in("ecx") 0x800 + reg, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags))
+    }
+}
+
 /// Load a new page-table root.
 ///
 /// # Safety
@@ -259,6 +280,22 @@ pub fn rdrand() -> Option<u64> {
 /// `AT_HWCAP` for Linux programs: CPUID leaf 1 EDX, as Linux reports it.
 pub fn hwcap() -> u64 {
     u64::from(cpuid(1, 0).3)
+}
+
+/// The CPU's brand string (CPUID 0x8000_0002-4), trimmed (M13a).
+pub fn brand() -> alloc::string::String {
+    if cpuid(0x8000_0000, 0).0 < 0x8000_0004 {
+        return alloc::string::String::from("unknown x86_64 CPU");
+    }
+    let mut b = alloc::vec::Vec::new();
+    for leaf in 0x8000_0002..=0x8000_0004u32 {
+        let (a, bx, c, d) = cpuid(leaf, 0);
+        for r in [a, bx, c, d] {
+            b.extend_from_slice(&r.to_le_bytes());
+        }
+    }
+    let s = alloc::string::String::from_utf8_lossy(&b);
+    alloc::string::String::from(s.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
 }
 
 /// `cpuid` with `leaf` and `subleaf`: (eax, ebx, ecx, edx).
