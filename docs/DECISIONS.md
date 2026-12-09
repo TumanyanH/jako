@@ -819,6 +819,16 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - a journal of the upgrade on the data partition: the boot path would need JakoFS before it knows which generation to trust;
   - rewriting `limine.conf` whole: FAT gives no atomic rename, so a cut could leave no configuration at all.
 
+### ADR-0049 — Review after U4: U5 next, three open questions closed, one test machine
+- **Status:** Decided (2026-12-09, after U4).
+- **Next milestone: U5 (Terminal),** ahead of M13a in the roadmap's suggested order. It is unblocked (M9d is done) and ends in something visible.
+- **U5 keeps htop in its test.** htop needs `/proc`, so U5 adds the minimal synthetic `/proc` htop reads (`stat`, `meminfo`, `uptime`, `loadavg`, and `/proc/<pid>/{stat,statm,status,cmdline}`), and htop is installed on the build host so the image carries it. This also closes M9d's skipped `m9d_htop_runs_on_a_pty`.
+- **OPEN-08 closed: no ring-0 WASM.** Ring 3 with hardware isolation stays (ADR-0002). Nothing measured so far shows user/kernel crossings dominating; reopen only if a measurement does.
+- **OPEN-09 closed for now: syscalls stay synchronous.** A batched submission ring is reconsidered when NVMe lands in M13a, and only with measurements from it. It stays in the unscheduled list.
+- **OPEN-22 closed: snapshots share blocks with M11b.** The user-visible layout (`/data/snapshots/<workspace>/NNNN`) stays. When M11b adds reflinks (`FICLONE`), taking a snapshot clones its files instead of copying them.
+- **Test hardware:** one real machine for now, an HP EliteBook 645 G10 (AMD Ryzen 7040, Zen 4, 2023; expected to be UEFI-only, to be confirmed in its firmware setup). It is the UEFI-only machine M13a and M13b ask for. It is also the working machine, so it boots Jako from USB and is never an install target for its internal disk. There is no BIOS-era machine yet, so that part of M13a's and M13b's done-when stays open.
+- **OPEN-21:** a first batch of design assets will be supplied; the token schema is drafted from it, as OPEN-21 recommends.
+
 ---
 
 ## Open (each has a recommendation)
@@ -848,10 +858,10 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
 ### OPEN-07 — Default speculative memory cap → decided in ADR-0025
 - **Original recommendation:** **32 MB** default, configurable between 16 and 64 MB, with per-domain quotas of 50% of the cap. These numbers are to be tuned in M7.
 
-### OPEN-08 — Ring-0 WASM (software isolation)
+### OPEN-08 — Ring-0 WASM (software isolation) → closed in ADR-0049
 - **Recommendation:** **not for now.** Ring 3 with hardware isolation (ADR-0002). Revisit after M7 if the cost of crossing between user and kernel space dominates.
 
-### OPEN-09 — Syscall ABI shape
+### OPEN-09 — Syscall ABI shape → synchronous for now, ADR-0049
 - **Recommendation:** plain synchronous syscalls first, with an io_uring-style batched submission ring considered after M7.
 - **Alternative:** ring-first. That gives better throughput, but brings a large attack surface and makes speculation harder to reason about.
 
@@ -949,6 +959,6 @@ Format: each entry has a status (**Decided** or **Open**), a context, the decisi
   - An intake can happen at any milestone, and a design checkpoint is held at each UI milestone.
 - **Open:** the token schema itself (names and scales). Recommendation: draft it in U1 from the first real asset batch, rather than invent it now.
 
-### OPEN-22 — Workspace snapshots: copies or copy-on-write
+### OPEN-22 — Workspace snapshots: copies or copy-on-write → decided in ADR-0049
 - **Now (U4):** a snapshot is a full copy of the workspace's files in `/data/snapshots`.
 - **Recommendation:** keep the user-visible layout, but let JakoFS share unchanged blocks between a workspace and its snapshots (reflinks), once workspaces grow beyond what copying handles quickly. Decide when M12's generation machinery exists, since both need block sharing.

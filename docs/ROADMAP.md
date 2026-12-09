@@ -509,6 +509,8 @@ x86_64 PCs and laptops from about **2011 to 2026**: Sandy Bridge and later on In
 
 Secure Boot has to be off for now (ADR-0038).
 
+**Test machines (ADR-0049):** an HP EliteBook 645 G10 (AMD Zen 4, UEFI), booted from USB only. No BIOS-era machine yet.
+
 ## M10 — Namespaces and the four domains (ADR-0035) ✅ (2026-12-05)
 **Goal:** every process sees a *namespace*: a table of names, each mapped to a directory capability. Native programs see the four domains. Linux programs see a classic Linux tree, projected from the same objects.
 - **Native view:** `/os` (the read-only OS image), `/cfg` (configuration overrides), `/data` (durable user data), `/scratch` (ephemeral data with lifespans). Today's initramfs moves under `/os`, and `/tmp` moves under `/scratch`.
@@ -784,6 +786,8 @@ Each step builds on the M8c desktop (`jwm`, `jsh`, `jnote`) and keeps the M8 und
 ### U5 — Terminal (needs M9d)
 - A terminal emulator over ptys, which runs Linux programs in the Linux view and native ones in the native view.
 - **Done when:** a scripted session edits a file in nvim, builds it with make, and runs htop, inside the terminal.
+- **Also in U5 (ADR-0049):** the minimal synthetic `/proc` htop needs, and htop on the build host, which also enables M9d's skipped htop test.
+- **Next:** U5 was chosen on 2026-12-09 to come before M13a (ADR-0049).
 
 ### U6 — System apps (needs M12 and M13b)
 - An update center (stage, trial, roll back).
